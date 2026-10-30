@@ -1086,6 +1086,107 @@ const GRADER_STANDARDS = {
   CGC: 'CGC (Certified Guaranty Company) grades on a whole-number 1-10 scale including a Pristine 10 tier. Standards are broadly comparable to PSA/SGC for centering, corners, edges, and surface; CGC has built strong market trust particularly for modern and Pokémon/TCG cards.',
 }
 
+// ── AI Pre-Grade v2 ──────────────────────────────────────────────────────────
+// Two calls from the app:
+//   1) POST /api/pregrade/locate  — finds the card's outline in each photo (cheap, fast) so the app can
+//      crop to the card and cut high-resolution close-ups of all 8 corners from the ORIGINAL photo.
+//   2) POST /api/pregrade         — grades from the cropped card images + corner close-ups.
+// Centering is measured by the model as border widths, but the ratios and the grade cap they imply are
+// computed here in code from each grader's published centering limits, so the same card always gets the
+// same centering verdict. The overall grade is then capped by the weakest category (how PSA grades).
+const PREGRADE_MODEL = process.env.PREGRADE_MODEL || 'claude-sonnet-5'
+const PREGRADE_FALLBACK_MODEL = 'claude-sonnet-5'
+
+const locateLimiter = rateLimit({
+  windowMs: 24 * 60 * 60 * 1000, max: 120, standardHeaders: true, legacyHeaders: false,
+  keyGenerator: (req) => (req.user && req.user.id) || req.ip,
+  message: { error: 'Daily AI usage limit reached. Please try again tomorrow.' }
+})
+
+function parseDataUrl(v) {
+  if (!v || typeof v !== 'string') return null
+  const m = v.match(/^data:([^;]+);base64,(.+)$/)
+  if (m) return { mediaType: m[1], base64: m[2] }
+  return { mediaType: 'image/jpeg', base64: v }
+}
+function imgBlock(img) { return { type: 'image', source: { type: 'base64', media_type: img.mediaType, data: img.base64 } } }
+
+// Pull the first complete JSON object out of a model reply (tolerates code fences / stray text).
+function extractJson(text) {
+  const s = text.indexOf('{'), e = text.lastIndexOf('}')
+  if (s < 0 || e <= s) throw new Error('no JSON object in reply')
+  return JSON.parse(text.slice(s, e + 1))
+}
+
+// Calls the model; falls back to the known-good model if the configured one is unavailable,
+// and retries once with a bigger budget if the reply was cut off.
+async function askModel(content, maxTokens) {
+  let model = PREGRADE_MODEL
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const msg = await anthropic.messages.create({ model, max_tokens: maxTokens, messages: [{ role: 'user', content }] })
+      const textBlock = (msg.content || []).find(b => b.type === 'text')
+      if (msg.stop_reason === 'refusal' || !textBlock) return { refused: true }
+      if (msg.stop_reason === 'max_tokens' && attempt < 2) { maxTokens = Math.min(maxTokens * 2, 12000); continue }
+      return { text: textBlock.text.trim(), model }
+    } catch (err) {
+      const status = err && err.status
+      if ((status === 404 || (status === 400 && /model/i.test(err.message || ''))) && model !== PREGRADE_FALLBACK_MODEL) { model = PREGRADE_FALLBACK_MODEL; continue }
+      throw err
+    }
+  }
+  throw new Error('The AI reply was too long to finish — please try again.')
+}
+
+app.post('/api/pregrade/locate', requireAuth, locateLimiter, async (req, res) => {
+  try {
+    const front = parseDataUrl(req.body.image), back = parseDataUrl(req.body.imageBack)
+    if (!front || !back) return res.status(400).json({ error: 'Front and back images are required' })
+    const content = [
+      { type: 'text', text: 'Image A is the FRONT of a trading card photo, image B is the BACK.' },
+      imgBlock(front), imgBlock(back),
+      { type: 'text', text: `For each image, find the outer edge of the physical card itself (NOT a sleeve, top-loader, slab, hand, mat or table). Give its bounding box as fractions of the image width/height (0 = left/top, 1 = right/bottom), as tight to the card's actual cut edge as you can. Also report anything that will hurt a condition inspection.
+Return ONLY JSON: {"front":{"found":true,"x0":0.0,"y0":0.0,"x1":1.0,"y1":1.0,"tiltDegrees":0,"inHolder":"none|sleeve|toploader|slab|unknown"},"back":{same shape},"quality":{"glare":false,"blurry":false,"tooDark":false,"cardTooSmall":false,"notes":"one short sentence or empty"}}` }
+    ]
+    const out = await askModel(content, 400)
+    if (out.refused) return res.status(422).json({ error: 'Could not find a card in these photos.' })
+    let data
+    try { data = extractJson(out.text) } catch (e) { return res.status(502).json({ error: 'Could not read card position' }) }
+    const clamp = v => Math.max(0, Math.min(1, Number(v)))
+    for (const side of ['front', 'back']) {
+      const b = data[side]
+      if (!b || !b.found || !(clamp(b.x1) - clamp(b.x0) > 0.2) || !(clamp(b.y1) - clamp(b.y0) > 0.2)) { data[side] = { found: false }; continue }
+      data[side] = { found: true, x0: clamp(b.x0), y0: clamp(b.y0), x1: clamp(b.x1), y1: clamp(b.y1), tiltDegrees: Number(b.tiltDegrees) || 0, inHolder: b.inHolder || 'unknown' }
+    }
+    res.json({ success: true, ...data })
+  } catch (err) {
+    console.error('[Pregrade/locate] error:', err.message)
+    res.status(500).json({ error: 'Card locate failed: ' + err.message })
+  }
+})
+
+// Published front/back centering limits for each grade (worst-side ratio, e.g. 60 means 60/40).
+const CENTERING_LIMITS = {
+  PSA: [[10, 55, 75], [9, 60, 90], [8, 65, 90], [7, 70, 90], [6, 80, 90], [5, 85, 90], [4, 85, 90], [3, 90, 90], [2, 90, 90]],
+  SGC: [[10, 55, 70], [9, 60, 80], [8, 65, 90], [7, 70, 90], [6, 80, 90], [5, 85, 90], [4, 85, 90], [3, 90, 90], [2, 90, 90]],
+  CGC: [[10, 55, 75], [9, 60, 90], [8, 65, 90], [7, 70, 90], [6, 80, 90], [5, 85, 90], [4, 85, 90], [3, 90, 90], [2, 90, 90]],
+  BGS: [[10, 50, 55], [9.5, 55, 60], [9, 55, 70], [8.5, 60, 80], [8, 65, 90], [7, 70, 95], [6, 80, 100], [5, 85, 100], [4, 90, 100]],
+}
+function sideRatio(m) {
+  if (!m) return null
+  const l = Number(m.left), r = Number(m.right), t = Number(m.top), b = Number(m.bottom)
+  if (![l, r, t, b].every(v => isFinite(v) && v >= 0) || l + r <= 0 || t + b <= 0) return null
+  const lr = Math.round(Math.max(l, r) / (l + r) * 100), tb = Math.round(Math.max(t, b) / (t + b) * 100)
+  return { lr, tb, worst: Math.max(lr, tb), lrText: `${lr}/${100 - lr}`, tbText: `${tb}/${100 - tb}` }
+}
+function centeringCap(grader, front, back) {
+  const table = CENTERING_LIMITS[grader] || CENTERING_LIMITS.PSA
+  const f = front ? front.worst : 50, b = back ? back.worst : 50
+  for (const [grade, fMax, bMax] of table) if (f <= fMax && b <= bMax) return grade
+  return 1
+}
+const roundGrade = (g, grader) => grader === 'BGS' ? Math.round(g * 2) / 2 : Math.floor(g)
+
 app.post('/api/pregrade', requireAuth, aiLimiter, upload.fields([{ name: 'image', maxCount: 1 }, { name: 'imageBack', maxCount: 1 }]), async (req, res) => {
   try {
     function extractImage(fileField, bodyField) {
@@ -1093,56 +1194,116 @@ app.post('/api/pregrade', requireAuth, aiLimiter, upload.fields([{ name: 'image'
         const f = req.files[fileField][0]
         return { mediaType: f.mimetype || 'image/jpeg', base64: f.buffer.toString('base64') }
       }
-      if (req.body[bodyField]) {
-        const match = req.body[bodyField].match(/^data:([^;]+);base64,(.+)$/)
-        if (match) return { mediaType: match[1], base64: match[2] }
-        return { mediaType: 'image/jpeg', base64: req.body[bodyField] }
-      }
-      return null
+      return parseDataUrl(req.body[bodyField])
     }
     const front = extractImage('image', 'image')
     const back = extractImage('imageBack', 'imageBack')
     if (!front) return res.status(400).json({ error: 'No front image provided' })
     if (!back) return res.status(400).json({ error: 'A back image is required for an accurate pre-grade estimate' })
-
     const graderInput = (req.body.grader || 'PSA').toUpperCase()
     const grader = GRADER_STANDARDS[graderInput] ? graderInput : 'PSA'
     const standardsNote = GRADER_STANDARDS[grader]
+    const CORNER_NAMES = ['top-left', 'top-right', 'bottom-left', 'bottom-right']
+    const crops = req.body.crops || {}
+    const frontCrops = Array.isArray(crops.front) ? crops.front.map(parseDataUrl).filter(Boolean).slice(0, 4) : []
+    const backCrops = Array.isArray(crops.back) ? crops.back.map(parseDataUrl).filter(Boolean).slice(0, 4) : []
+    const hasCrops = frontCrops.length === 4 && backCrops.length === 4
 
-    const content = [
-      { type: 'image', source: { type: 'base64', media_type: front.mediaType, data: front.base64 } },
-      { type: 'image', source: { type: 'base64', media_type: back.mediaType, data: back.base64 } },
-      {
-        type: 'text',
-        text: `You are an expert sports/TCG card grader. The first image is the FRONT of the card, the second image is the BACK. Assess this card's condition as if pre-screening it for submission to ${grader}, using ${grader}'s actual grading standards: ${standardsNote}
-
-Give an honest, conservative assessment — this is used by a collector to decide whether a card is worth the cost of professional grading, so do not inflate the estimate. Note visible flaws precisely (e.g. "soft corner, bottom-left" rather than just "corners good"). If image quality, glare, or angle limits your ability to judge a specific aspect, say so in that aspect's assessment rather than guessing confidently. This is also sometimes used before the card is even purchased — e.g. from an eBay or CollX listing photo — to help decide whether it is worth buying in the first place; give a buy recommendation based purely on the card's assessed condition and grading potential, not price (you have no price data): "buy" if condition supports the estimated grade range well, "caution" for borderline flaws that could cap the grade, "pass" if condition issues make a low grade or non-gradable result likely.
-
-Also identify the card itself from these same photos, so the collector does not have to scan it a second time. ${CARD_ID_GUIDE}
-
-Return ONLY valid JSON with no markdown, in exactly this shape:
-{"card":${CARD_ID_JSON},"grader":"${grader}","centering":{"assessment":"1-2 sentence assessment","estimate":"e.g. 55/45 or null if not assessable"},"corners":{"assessment":"1-2 sentence assessment","condition":"sharp|slightly worn|worn"},"edges":{"assessment":"1-2 sentence assessment","condition":"clean|minor chipping|worn"},"surface":{"assessment":"1-2 sentence assessment","condition":"clean|minor flaws|notable flaws"},"estimatedGradeRange":"e.g. 8-9","gradable":true,"gradableReasoning":"1-2 sentences on why it is or isn't worth submitting for grading at this estimated range","buyRecommendation":{"verdict":"buy|caution|pass","reasoning":"2-3 sentences explaining the buy/caution/pass call based on condition and grading potential"},"limitations":"1-2 sentences noting this is a photo-based estimate only, not a substitute for in-hand professional grading, and what (if anything) limited this assessment"}`,
-      },
-    ]
-
-    const message = await anthropic.messages.create({
-      model: 'claude-sonnet-5', max_tokens: 1500,
-      messages: [{ role: 'user', content }]
-    })
-    const textBlock = (message.content || []).find(b => b.type === 'text')
-    if (message.stop_reason === 'refusal' || !textBlock) {
-      return res.status(422).json({ error: 'The AI could not analyze these photos. Try clearer, well-lit photos of the front and back of the actual card, then try again.' })
+    const content = [{ type: 'text', text: 'FRONT of the card (full view):' }, imgBlock(front), { type: 'text', text: 'BACK of the card (full view):' }, imgBlock(back)]
+    if (hasCrops) {
+      frontCrops.forEach((c, i) => content.push({ type: 'text', text: `FRONT ${CORNER_NAMES[i]} corner, high-resolution close-up:` }, imgBlock(c)))
+      backCrops.forEach((c, i) => content.push({ type: 'text', text: `BACK ${CORNER_NAMES[i]} corner, high-resolution close-up (note: left/right are as seen when looking at the back):` }, imgBlock(c)))
     }
-    const responseText = textBlock.text.trim()
-    let pregradeData
-    try { const m = responseText.match(/\{[\s\S]*\}/); pregradeData = JSON.parse(m ? m[0] : responseText) }
-    catch (e) { return res.status(500).json({ error: 'Could not parse pre-grade data', raw: responseText }) }
-    const { card: cardData, ...pregradeOnly } = pregradeData || {}
+    content.push({
+      type: 'text',
+      text: `You are a meticulous professional card grader pre-screening this card for ${grader}. ${grader} standards: ${standardsNote}
+
+Inspect like a grader under a lamp, in this order, and record what you actually SEE — never assume a category is fine because the card looks new:
+1. CENTERING — on the FRONT and the BACK separately, estimate the width of each printed border (left, right, top, bottom) as a percentage of the card's total width (left/right) or height (top/bottom). Measure to the edge of the printed design/frame. If a side is full-bleed (no visible border), set "borderless": true for that side and judge print alignment visually instead.
+2. CORNERS — ${hasCrops ? 'use the 8 close-ups' : 'zoom into each corner of both full views'}. Each corner is one of: "sharp" (pointed, no white), "minor wear" (faint whitening or a tiny touch), "soft" (visibly rounded/fuzzy), "damaged" (ding, bend, layering, peel). Back corners show whitening most clearly.
+3. EDGES — each of the 4 edges, front and back: "clean", "minor whitening", "chipping" (colored border flaking, common on dark borders), or "rough cut".
+4. SURFACE — list every flaw you can see with side and location: scratches, print lines, print dots/snow, roller marks, dimples/indents, creases, stains, loss of gloss, refractor scuffing, off-registration/focus. Distinguish real flaws from glare, reflections, sleeve marks or dust; if glare hides an area, say so.
+5. Then grade each category on the ${grader} scale${grader === 'BGS' ? ' (half grades allowed)' : ''}, and give the overall estimate. ${grader === 'BGS' ? 'BGS overall is roughly the average of subgrades, but cannot be more than ~1 grade above the lowest subgrade.' : `${grader} overall grade is limited by the weakest category — one soft corner or one visible surface flaw keeps a card out of a 10.`}
+
+Be honest and conservative: this decides whether a collector spends money grading (or buying) the card. Treat modern cards as NOT automatically gem mint. If photo quality limits a judgment, lower your confidence and say what to reshoot.
+
+Also identify the card itself from these photos. ${CARD_ID_GUIDE}
+
+Return ONLY valid JSON, no markdown, in exactly this shape (findings first, grades last):
+{"card":${CARD_ID_JSON},
+"photoQuality":{"rating":"good|fair|poor","issues":["e.g. glare across the top half of the front"],"reshootTips":"one sentence, or empty"},
+"centering":{"front":{"borderless":false,"left":0,"right":0,"top":0,"bottom":0},"back":{"borderless":false,"left":0,"right":0,"top":0,"bottom":0},"assessment":"1-2 sentences"},
+"corners":{"front":{"topLeft":"sharp","topRight":"sharp","bottomLeft":"sharp","bottomRight":"sharp"},"back":{"topLeft":"sharp","topRight":"sharp","bottomLeft":"sharp","bottomRight":"sharp"},"assessment":"1-2 sentences naming the worst corner","condition":"sharp|slightly worn|worn"},
+"edges":{"front":{"top":"clean","right":"clean","bottom":"clean","left":"clean"},"back":{"top":"clean","right":"clean","bottom":"clean","left":"clean"},"assessment":"1-2 sentences","condition":"clean|minor chipping|worn"},
+"surface":{"flaws":[{"side":"front|back","location":"e.g. upper-left near the logo","type":"scratch","severity":"minor|moderate|major"}],"assessment":"1-2 sentences","condition":"clean|minor flaws|notable flaws"},
+"subgrades":{"centering":9,"corners":9,"edges":9,"surface":9},
+"mostLikelyGrade":9,
+"estimatedGradeRange":"8-9",
+"gradeOdds":{"10":10,"9":50,"8":30,"7 or lower":10},
+"confidence":"high|medium|low",
+"gradable":true,
+"gradableReasoning":"1-2 sentences on whether it is worth submitting at this range",
+"buyRecommendation":{"verdict":"buy|caution|pass","reasoning":"2-3 sentences based purely on condition and grading potential (you have no price data)"},
+"limitations":"1 sentence: photo-based estimate, not a substitute for in-hand grading, plus what limited this one"}`
+    })
+
+    const out = await askModel(content, 4000)
+    if (out.refused) return res.status(422).json({ error: 'The AI could not analyze these photos. Try clearer, well-lit photos of the front and back of the actual card, then try again.' })
+    let data
+    try { data = extractJson(out.text) }
+    catch (e) { console.error('[Pregrade] unparseable reply:', out.text.slice(0, 300)); return res.status(502).json({ error: 'The AI reply came back incomplete — please tap Analyze again.' }) }
+
+    const { card: cardData, ...pg } = data || {}
+    pg.grader = grader
+
+    // ── Deterministic centering + grade capping ──
+    const c = pg.centering || (pg.centering = {})
+    const fr = c.front && !c.front.borderless ? sideRatio(c.front) : null
+    const br = c.back && !c.back.borderless ? sideRatio(c.back) : null
+    c.frontRatio = fr ? { leftRight: fr.lrText, topBottom: fr.tbText } : null
+    c.backRatio = br ? { leftRight: br.lrText, topBottom: br.tbText } : null
+    c.estimate = fr ? `Front ${fr.worst}/${100 - fr.worst}` + (br ? `, back ${br.worst}/${100 - br.worst}` : '') : (c.front && c.front.borderless ? 'Borderless — judged visually' : null)
+    const sub = pg.subgrades || (pg.subgrades = {})
+    if (fr || br) {
+      const cap = centeringCap(grader, fr, br)
+      c.gradeCap = cap
+      const lim = (CENTERING_LIMITS[grader] || CENTERING_LIMITS.PSA)[0]
+      c.capNote = `${grader} ${lim[0]} needs ≤${lim[1]}/${100 - lim[1]} front and ≤${lim[2]}/${100 - lim[2]} back; measured centering supports up to ${grader} ${cap}.`
+      if (!(Number(sub.centering) <= cap)) sub.centering = cap
+    }
+    const vals = ['centering', 'corners', 'edges', 'surface'].map(k => Number(sub[k])).filter(v => isFinite(v) && v > 0)
+    if (vals.length === 4) {
+      const lowest = Math.min(...vals)
+      const ceiling = grader === 'BGS' ? Math.min(10, lowest + 1, vals.reduce((a, b) => a + b, 0) / 4 + 0.25) : lowest
+      const capped = roundGrade(ceiling, grader)
+      pg.gradeCeiling = capped
+      if (!(Number(pg.mostLikelyGrade) <= capped)) pg.mostLikelyGrade = capped
+      // Keep the range consistent with the ceiling.
+      const nums = String(pg.estimatedGradeRange || '').match(/\d+(\.\d)?/g)
+      if (nums && nums.length) {
+        let lo = Math.min(...nums.map(Number)), hi = Math.max(...nums.map(Number))
+        hi = Math.min(hi, capped); lo = Math.min(lo, hi)
+        pg.estimatedGradeRange = lo === hi ? String(hi) : `${lo}-${hi}`
+      } else pg.estimatedGradeRange = String(capped)
+      // Odds can't put weight on grades above the ceiling.
+      if (pg.gradeOdds && typeof pg.gradeOdds === 'object') {
+        const entries = Object.entries(pg.gradeOdds).map(([k, v]) => [k, Number(v) || 0])
+        let moved = 0
+        const kept = entries.map(([k, v]) => { const g = parseFloat(k); if (isFinite(g) && g > capped) { moved += v; return [k, 0] } return [k, v] })
+        if (moved) { const tgt = kept.find(([k]) => parseFloat(k) === capped) || kept.find(([k]) => /lower/i.test(k)); if (tgt) tgt[1] += moved }
+        pg.gradeOdds = Object.fromEntries(kept)
+      }
+    }
+    pg.model = out.model
+    pg.usedCloseUps = hasCrops
     const catalog = cardData ? await catalogCrossCheck(cardData) : null
-    res.json({ success: true, card: cardData || null, catalog, pregrade: pregradeOnly, assessedAt: new Date().toISOString() })
+    res.json({ success: true, card: cardData || null, catalog, pregrade: pg, assessedAt: new Date().toISOString() })
   } catch (err) {
     console.error('[Pregrade] error:', err.message)
-    res.status(500).json({ error: err.message })
+    try { Sentry.captureException(err) } catch (e) {}
+    const status = err && err.status
+    const msg = status === 429 || status === 529 ? 'The AI service is busy right now — please try again in a minute.' : 'Pre-grade failed: ' + err.message
+    res.status(500).json({ error: msg })
   }
 })
 
