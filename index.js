@@ -1328,6 +1328,49 @@ app.post('/api/comps/bulk', requireAuth, async (req, res) => {
 })
 
 // ── SportsCardsPro multi-grade pricing (raw / PSA / BGS / CGC / SGC) — on-demand lookup tool ──
+// ── PSA population (Gem Rate) via SportsCardsPro card pages ───────────────────────────────
+// SCP embeds PSA's population census for a card (grades 1-10, updated monthly) on its public
+// card page as VGPC.pop_data. Cached 24h per product so each card is fetched at most once a day.
+const popCache = new Map()
+const POP_TTL_MS = 24 * 60 * 60 * 1000
+function summarizePop(arr) {
+  if (!Array.isArray(arr) || arr.length < 10) return null
+  const counts = arr.slice(0, 10).map(n => Number(n) || 0)
+  const total = counts.reduce((a, b) => a + b, 0)
+  if (!total) return null
+  const pct = n => Math.round((n / total) * 1000) / 10
+  return { total, g10: counts[9], g9: counts[8], g8: counts[7], rate10: pct(counts[9]), rate9: pct(counts[8]), rate8: pct(counts[7]), byGrade: counts }
+}
+function parseScpPop(html) {
+  const m = String(html || '').match(/VGPC\.pop_data\s*=\s*(\{[^;<]*\})/)
+  let raw = null
+  if (m) { try { raw = JSON.parse(m[1]) } catch (e) { raw = null } }
+  return raw ? { psa: summarizePop(raw.psa), cgc: summarizePop(raw.cgc) } : { psa: null, cgc: null }
+}
+async function fetchScpPop(productId) {
+  const hit = popCache.get(productId)
+  if (hit && Date.now() - hit.at < POP_TTL_MS) return hit.data
+  const r = await fetch(`https://www.sportscardspro.com/game/${productId}`, { headers: { 'User-Agent': 'GradeEdgePro/1.0 (gem rate; Legendary subscriber; support@boisesummitcards.com)', 'Accept': 'text/html' } })
+  if (!r.ok) throw new Error(`SportsCardsPro page error: ${r.status}`)
+  const data = parseScpPop(await r.text())
+  popCache.set(productId, { at: Date.now(), data })
+  if (popCache.size > 5000) popCache.delete(popCache.keys().next().value)
+  return data
+}
+
+app.get('/api/pop', requireAuth, async (req, res) => {
+  try {
+    const productId = String(req.query.productId || '').trim()
+    if (!/^\d{1,12}$/.test(productId)) return res.status(400).json({ error: 'productId must be a SportsCardsPro product id' })
+    const data = await fetchScpPop(productId)
+    if (!data.psa) return res.json({ status: 'no_pop', productId })
+    res.json({ status: 'success', productId, ...data, source: 'PSA population report via SportsCardsPro (updated monthly)' })
+  } catch (err) {
+    console.warn('[Pop]', err.message)
+    res.status(502).json({ error: 'Could not load population data right now' })
+  }
+})
+
 app.get('/api/comps/multigrade', requireAuth, async (req, res) => {
   try {
     const { player, year, brand, cardNum, parallel, numbered } = req.query
