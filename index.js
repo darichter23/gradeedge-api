@@ -1371,6 +1371,76 @@ app.get('/api/pop', requireAuth, async (req, res) => {
   }
 })
 
+// ── CSV import helpers: read PSA descriptions with the AI, and pull PSA slab photos ─────────
+// POST /api/identify-text  { items: [{ description, year? }] }  (max 50)
+// PSA order files give one line per card ("2023 TOPPS ALL ACES AA11 SHOHEI OHTANI") with no
+// separators, so split it into fields (and add the team) with one cheap text-only model call.
+app.post('/api/identify-text', requireAuth, aiLimiter, async (req, res) => {
+  try {
+    const items = Array.isArray(req.body && req.body.items) ? req.body.items.slice(0, 50) : []
+    const lines = items.map((it, i) => `${i + 1}. ${String((it && it.description) || '').replace(/\s+/g, ' ').trim().slice(0, 200)}`).filter(l => !/^\d+\.\s*$/.test(l))
+    if (!lines.length) return res.status(400).json({ error: 'No descriptions provided' })
+    const prompt = `Each line below is a graded trading card's label text from PSA (all caps, no separators), in this order: year, set/brand, card number, player, then sometimes a parallel/variety at the end.
+Split each into fields. Rules:
+- brand = manufacturer + product line + insert set as printed (e.g. "Topps All Aces", "Panini Prizm", "Topps Chrome"), in normal title case.
+- cardNum = the card number exactly as printed, without "#" (e.g. "AA11", "150", "US175"). null if there is none.
+- player = the person's (or character's) name only, in normal capitalization (e.g. "Shohei Ohtani", "Patrick Mahomes II").
+- parallel = the color/refractor/variation name if one is given (e.g. "Gold Refractor", "Silver Prizm"), else null. Do not put the insert set here.
+- team = the team the player was on for that card/year (e.g. "Los Angeles Angels"), or null if not a team sport or unknown.
+- sport = Baseball | Basketball | Football | Hockey | Soccer | Pokemon TCG | Other.
+- rookie = true only if the text says RC / ROOKIE.
+Return ONLY a JSON array with one object per line, same order: [{"n":1,"year":"2023","brand":"...","cardNum":"...","player":"...","parallel":null,"team":"...","sport":"...","rookie":false}]
+
+${lines.join('\n')}`
+    const out = await askModel([{ type: 'text', text: prompt }], 3000)
+    if (out.refused) return res.status(422).json({ error: 'Could not read these descriptions' })
+    let data
+    try { data = extractJson(out.text) } catch (e) { return res.status(502).json({ error: 'The AI reply came back incomplete — please try again.' }) }
+    if (!Array.isArray(data)) data = Array.isArray(data && data.items) ? data.items : []
+    res.json({ success: true, items: data })
+  } catch (err) {
+    console.warn('[identify-text]', err.message)
+    res.status(500).json({ error: 'Could not read these descriptions right now' })
+  }
+})
+
+// GET /api/psa/cert-images?cert=12345678 → { front, back } as data URLs, from PSA's official
+// Public API (needs PSA_API_TOKEN in Railway variables; free tier = 100 calls/day).
+app.get('/api/psa/cert-images', requireAuth, async (req, res) => {
+  try {
+    const cert = String(req.query.cert || '').trim()
+    if (!/^\d{6,12}$/.test(cert)) return res.status(400).json({ error: 'cert must be a PSA cert number' })
+    const token = process.env.PSA_API_TOKEN
+    if (!token) return res.status(501).json({ error: 'not_configured' })
+    const r = await fetch(`https://api.psacard.com/publicapi/cert/GetImagesByCertNumber/${cert}`, { headers: { Authorization: `bearer ${token}`, Accept: 'application/json' } })
+    if (r.status === 401 || r.status === 403) return res.status(502).json({ error: 'PSA rejected the API token — it may have expired' })
+    if (r.status === 429) return res.status(429).json({ error: 'PSA daily API limit reached — try again tomorrow' })
+    if (!r.ok) return res.status(502).json({ error: `PSA error ${r.status}` })
+    const body = await r.json().catch(() => null)
+    const list = Array.isArray(body) ? body : (body && (body.Images || body.images || body.ImageList)) || []
+    const pick = front => {
+      const hit = list.find(x => x && (x.IsFrontImage === front || x.isFrontImage === front))
+      return hit && (hit.ImageURL || hit.imageURL || hit.ImageUrl || hit.url) || null
+    }
+    const toDataUrl = async (url) => {
+      if (!url || !/^https:\/\//i.test(url)) return null
+      const ir = await fetch(url)
+      if (!ir.ok) return null
+      const type = (ir.headers.get('content-type') || 'image/jpeg').split(';')[0]
+      if (!/^image\//.test(type)) return null
+      const buf = Buffer.from(await ir.arrayBuffer())
+      if (buf.length > 8 * 1024 * 1024) return null
+      return `data:${type};base64,${buf.toString('base64')}`
+    }
+    const [front, back] = await Promise.all([toDataUrl(pick(true)), toDataUrl(pick(false))])
+    if (!front && !back) return res.json({ status: 'no_images', cert })
+    res.json({ status: 'success', cert, front, back })
+  } catch (err) {
+    console.warn('[psa-images]', err.message)
+    res.status(502).json({ error: 'Could not load PSA images right now' })
+  }
+})
+
 app.get('/api/comps/multigrade', requireAuth, async (req, res) => {
   try {
     const { player, year, brand, cardNum, parallel, numbered } = req.query
