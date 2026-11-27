@@ -1389,7 +1389,7 @@ Split each into fields. Rules:
 - team = the team the player was on for that card/year (e.g. "Los Angeles Angels"), or null if not a team sport or unknown.
 - sport = Baseball | Basketball | Football | Hockey | Soccer | Pokemon TCG | Other.
 - rookie = true only if the text says RC / ROOKIE.
-Return ONLY a JSON array with one object per line, same order: [{"n":1,"year":"2023","brand":"...","cardNum":"...","player":"...","parallel":null,"team":"...","sport":"...","rookie":false}]
+Return ONLY JSON in this exact shape, one item per line in the same order: {"items":[{"n":1,"year":"2023","brand":"...","cardNum":"...","player":"...","parallel":null,"team":"...","sport":"...","rookie":false}]}
 
 ${lines.join('\n')}`
     const out = await askModel([{ type: 'text', text: prompt }], 3000)
