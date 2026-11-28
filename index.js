@@ -1410,6 +1410,10 @@ app.get('/api/psa/cert-images', requireAuth, async (req, res) => {
   try {
     const cert = String(req.query.cert || '').trim()
     if (!/^\d{6,12}$/.test(cert)) return res.status(400).json({ error: 'cert must be a PSA cert number' })
+    // PSA's free API license covers the owner's own sales, not a subscription product's users, so only the
+    // accounts listed here (default: Derick's) may pull PSA photos until a commercial agreement is in place.
+    const allowed = (process.env.PSA_IMAGES_USER_IDS || 'e07450f6-9bfd-433b-b5dd-0f1883ad53bf').split(',').map(s => s.trim()).filter(Boolean)
+    if (!req.user || !allowed.includes(req.user.id)) return res.status(403).json({ error: 'PSA slab photos are not available on this account yet.' })
     const token = process.env.PSA_API_TOKEN
     if (!token) return res.status(501).json({ error: 'not_configured' })
     const r = await fetch(`https://api.psacard.com/publicapi/cert/GetImagesByCertNumber/${cert}`, { headers: { Authorization: `bearer ${token}`, Accept: 'application/json' } })
