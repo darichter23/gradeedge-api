@@ -1417,7 +1417,12 @@ app.get('/api/psa/cert-images', requireAuth, async (req, res) => {
     const token = process.env.PSA_API_TOKEN
     if (!token) return res.status(501).json({ error: 'not_configured' })
     const r = await fetch(`https://api.psacard.com/publicapi/cert/GetImagesByCertNumber/${cert}`, { headers: { Authorization: `bearer ${token}`, Accept: 'application/json' } })
-    if (r.status === 401 || r.status === 403) return res.status(502).json({ error: 'PSA rejected the API token — it may have expired' })
+    if (r.status === 401 || r.status === 403) {
+      // Include PSA's own reason (never the token) so a bad/expired token is easy to diagnose.
+      const why = (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 200)
+      console.warn('[psa-images] PSA', r.status, why)
+      return res.status(502).json({ error: 'PSA rejected the API token', psaStatus: r.status, psaReason: why })
+    }
     if (r.status === 429) return res.status(429).json({ error: 'PSA daily API limit reached — try again tomorrow' })
     if (!r.ok) return res.status(502).json({ error: `PSA error ${r.status}` })
     const body = await r.json().catch(() => null)
