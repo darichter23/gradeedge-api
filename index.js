@@ -1716,11 +1716,12 @@ const SNACK_MIN_GEM = 40
 const SNACK_MIN_POP = 25
 const SNACK_MULT = 2
 const SNACK_SIZE = 5
-const SNACK_FLAGSHIP_QUERIES = [
-  '2025 Topps Chrome', '2025 Bowman Chrome', '2025 Topps Series 1', '2025 Bowman Draft',
-  '2024 Topps Chrome', '2024 Bowman Chrome',
-  '2025 Panini Prizm Football', '2024 Panini Prizm Football', '2025 Donruss Optic Football',
-  '2024-25 Panini Prizm Basketball', '2024-25 Topps Chrome Basketball', '2025-26 Topps Chrome Basketball',
+// Exact SportsCardsPro set (console) names; one that SCP doesn't have is skipped quietly.
+const SNACK_FLAGSHIP_SETS = [
+  'Baseball Cards 2025 Topps Chrome', 'Baseball Cards 2025 Bowman Chrome', 'Baseball Cards 2025 Bowman Draft',
+  'Baseball Cards 2024 Topps Chrome', 'Baseball Cards 2025 Topps',
+  'Football Cards 2025 Panini Prizm', 'Football Cards 2024 Panini Prizm', 'Football Cards 2025 Donruss Optic',
+  'Basketball Cards 2024 Panini Prizm', 'Basketball Cards 2025 Topps Chrome',
 ]
 
 // One shared gate so all new SportsCardsPro traffic stays at ~1 request/second.
@@ -1750,9 +1751,12 @@ const scpPageCache = new Map()
 async function fetchScpPage(productId) {
   const hit = scpPageCache.get(productId)
   if (hit && Date.now() - hit.at < 24 * 60 * 60 * 1000) return hit.data
-  await scpGate()
-  const r = await fetch(`https://www.sportscardspro.com/game/${productId}`, { headers: { 'User-Agent': 'GradeEdgePro/1.0 (snack pack; Legendary subscriber; support@boisesummitcards.com)', 'Accept': 'text/html' } })
-  if (!r.ok) throw new Error(`SportsCardsPro page error: ${r.status}`)
+  const r = await withRetry429(async () => {
+    await slowGate('page', 2500)
+    const resp = await fetch(`https://www.sportscardspro.com/game/${productId}`, { headers: { 'User-Agent': 'GradeEdgePro/1.0 (snack pack; Legendary subscriber; support@boisesummitcards.com)', 'Accept': 'text/html' } })
+    if (!resp.ok) throw new Error(`SportsCardsPro page error: ${resp.status}`)
+    return resp
+  }, [20000])
   const html = await r.text()
   let chart = null
   const cm = html.match(/VGPC\.chart_data\s*=\s*(\{[^;<]*\})/)
@@ -1832,6 +1836,14 @@ function listingTier(title) {
 
 // Does an eBay title describe this SCP product? Card number + year + set words must all appear,
 // and a bracketed parallel must appear too; a base product loses to any parallel the title names.
+const NON_PARALLEL_TAGS = /^(rc|rookie|sp|ssp|1st|1st edition|variation|var)$/i
+function parallelOf(productName) {
+  const tags = (String(productName || '').match(/\[([^\]]+)\]/g) || []).map(t => t.slice(1, -1).trim())
+  return tags.find(t => !NON_PARALLEL_TAGS.test(t)) || ''
+}
+// A base card only matches a title that names no parallel finish (team names stripped first).
+const TEAM_COLOR_WORDS = /\b(red sox|white sox|blue jays|red wings|golden state|golden knights|green bay|blue jackets|gold glove|black hawks|blackhawks|orange county)\b/g
+const PARALLEL_WORDS = /\b(refractor|x-?fractor|superfractor|prizm|silver|gold|green|blue|red|orange|purple|pink|black|aqua|sapphire|wave|holo|mojo|shimmer|cracked ice|lava|atomic|speckle|sepia|negative|auto|autograph|patch|printing plate)\b/
 const escRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 function setWordsOf(consoleName) {
   return String(consoleName || '').replace(/^[A-Za-z]+\s+Cards\s*/i, '').replace(/\b(19|20)\d{2}(-\d{2})?\b/g, ' ')
@@ -1850,7 +1862,7 @@ function matchScore(title, prod) {
   if (words.some(w => !t.includes(w))) return 0
   const last = (extractPlayerNameFromProduct(name).split(/\s+/).pop() || '').toLowerCase()
   if (last && !t.includes(last)) return 0
-  const par = (name.match(/\[([^\]]+)\]/) || [])[1]
+  const par = parallelOf(name)
   if (par) {
     const pw = par.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 1 && !/^\d+$/.test(w))
     if (pw.some(w => !t.includes(w))) return 0
@@ -1866,12 +1878,8 @@ function bestProductFor(title, products) {
   }
   // A base product only wins if the title doesn't name a parallel that some other product carries.
   if (best && bestScore === 5) {
-    const t = String(title).toLowerCase()
-    const namesOtherParallel = products.some(p => {
-      const par = (String(p['product-name']).match(/\[([^\]]+)\]/) || [])[1]
-      return par && par.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 2 && !/^\d+$/.test(w)).some(w => t.includes(w))
-    })
-    if (namesOtherParallel || /\/\s*\d{1,4}\b/.test(t)) return null
+    const t = String(title).toLowerCase().replace(TEAM_COLOR_WORDS, ' ')
+    if (PARALLEL_WORDS.test(t) || /\/\s*\d{1,4}\b/.test(t)) return null
   }
   return best
 }
@@ -1949,8 +1957,9 @@ app.get('/api/buying/player-deals', requireAuth, async (req, res) => {
       if (qq && !queue.includes(qq)) queue.push(qq)
     }
     const inline = queue.slice(0, 12), later = queue.slice(12, 60)
+    let lookupError = null
     for (const qq of inline) {
-      try { addProducts(await scpSearchCached(qq)) } catch (e) { break }
+      try { addProducts(await scpSearchCached(qq)) } catch (e) { lookupError = e.message; break }
     }
     const warming = later.filter(qq => !scpSearchCache.has(qq.trim().toLowerCase())).length
     if (warming) (async () => { for (const qq of later) { try { await scpSearchCached(qq) } catch (e) { break } } })()
@@ -1980,7 +1989,7 @@ app.get('/api/buying/player-deals', requireAuth, async (req, res) => {
     const data = {
       player, query: q, checkedAt: new Date().toISOString(),
       auctions: auctionsOut, deals: dealsOut,
-      warming,
+      warming, lookupError, catalogSize: catalog.size,
       counts: { auctionsScanned: auctions.length, binScanned: bins.length, binWithComp: bins.filter(l => l.comp && l.comp.value).length },
       ebaySearchUrl: `https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(q)}&_sacat=${cat || 0}`,
       source: 'Listings: eBay (live). Values: SportsCardsPro sold-price comps.',
@@ -2000,29 +2009,29 @@ const denverDay = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Amer
 const sportOfConsole = cn => { const s = (String(cn || '').match(/^([A-Za-z]+)\s+Cards/) || [])[1]; return s || null }
 const flagshipConsoleCache = { day: null, names: [] }
 
-async function resolveFlagshipConsoles() {
-  if (flagshipConsoleCache.day === denverDay() && flagshipConsoleCache.names.length) return flagshipConsoleCache.names
-  const names = []
-  for (const q of SNACK_FLAGSHIP_QUERIES) {
-    try {
-      const prods = await scpSearchCached(q)
-      const words = q.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 1 && !/^(19|20)\d{2}$/.test(w) && !/^\d{2}$/.test(w) && !['football', 'basketball', 'baseball'].includes(w))
-      const yr = (q.match(/\b(19|20)\d{2}/) || [])[0]
-      const counts = new Map()
-      for (const p of prods) {
-        const cn = String(p['console-name'] || '')
-        const cl = cn.toLowerCase()
-        if (yr && !cl.includes(yr)) continue
-        if (words.some(w => !cl.includes(w))) continue
-        counts.set(cn, (counts.get(cn) || 0) + 1)
-      }
-      // Shortest matching console name = the base product line, not an insert set
-      const pick = Array.from(counts.keys()).sort((a, b) => a.length - b.length)[0]
-      if (pick && !names.includes(pick)) names.push(pick)
-    } catch (e) { console.warn('[SnackPack] flagship resolve', q, e.message) }
+async function resolveFlagshipConsoles() { return SNACK_FLAGSHIP_SETS }
+
+// SCP throttles the per-set CSV download and card pages harder than the JSON API (we saw 429s),
+// so those go through their own slower gates and retry once or twice after a pause.
+let csvGateChain = Promise.resolve(), pageGateChain = Promise.resolve()
+function slowGate(which, ms) {
+  const chain = which === 'csv' ? csvGateChain : pageGateChain
+  const next = chain.then(() => new Promise(r => setTimeout(r, ms)))
+  if (which === 'csv') csvGateChain = next.catch(() => {}); else pageGateChain = next.catch(() => {})
+  return next
+}
+async function withRetry429(fn, waits) {
+  for (let i = 0; ; i++) {
+    try { return await fn() } catch (e) {
+      if (!/429/.test(e.message) || i >= waits.length) throw e
+      await new Promise(r => setTimeout(r, waits[i]))
+    }
   }
-  flagshipConsoleCache.day = denverDay(); flagshipConsoleCache.names = names
-  return names
+}
+async function loadSetCardsPolite(setRow) {
+  const hit = setCache.get(setRow.scp_uid)
+  if (hit && Date.now() - hit.at < SET_CACHE_TTL_MS) return hit
+  return withRetry429(async () => { await slowGate('csv', 8000); return loadSetCards(setRow) }, [45000, 90000])
 }
 
 function prelimCandidate(c) {
@@ -2067,7 +2076,7 @@ async function buildSnackPack(userId) {
     try {
       const setRow = await resolveScpSet(consoleName)
       if (!setRow) continue
-      const entry = await loadSetCards(setRow)
+      const entry = await loadSetCardsPolite(setRow)
       for (const c of entry.cards) add({ id: c.id, name: c.name, console: consoleName, raw: c.raw, psa9: c.psa9, psa10: c.psa10, vol: c.vol }, source)
     } catch (e) { log.push(`set ${consoleName}: ${e.message}`) }
   }
@@ -2082,18 +2091,21 @@ async function buildSnackPack(userId) {
   const shortlist = Array.from(byPlayer.values()).flat().sort((a, b) => b.prelim - a.prelim).slice(0, 40)
 
   const scored = []
+  const why = { noPop: 0, lowPop: 0, lowGem: 0, noHistory: 0, notDown: 0, errors: 0 }
   for (const c of shortlist) {
     try {
       const page = await fetchScpPage(c.id)
       const psa = page.pop && page.pop.psa
-      if (!psa || psa.total < SNACK_MIN_POP || psa.rate10 < SNACK_MIN_GEM) continue
+      if (!psa) { why.noPop++; continue }
+      if (psa.total < SNACK_MIN_POP) { why.lowPop++; continue }
+      if (psa.rate10 < SNACK_MIN_GEM) { why.lowGem++; continue }
       const rawTrend = trendFromSeries(chartSeries(page.chart, 'used'), c.raw)
       const p10Trend = trendFromSeries(chartSeries(page.chart, 'manualonly'), c.psa10)
-      if (!rawTrend) continue
+      if (!rawTrend) { why.noHistory++; continue }
       const offHigh = rawTrend.offHighPct != null ? rawTrend.offHighPct : 0
       const vs3 = rawTrend.vs3moPct != null ? rawTrend.vs3moPct : 0
       const isDown = offHigh <= -8 || vs3 <= -5
-      if (!isDown) continue
+      if (!isDown) { why.notDown++; continue }
       const sport = sportOfConsole(c.console)
       const ev = nextEventForSport(sport)
       const eventSoon = ev && ev.daysUntil <= 120 ? ev : null
@@ -2106,7 +2118,7 @@ async function buildSnackPack(userId) {
       reasons.push(`PSA 10 ≈ ${c.multiple}× your all-in cost`)
       if (eventSoon) reasons.push(`${eventSoon.name} in ${eventSoon.daysUntil} days`)
       scored.push({ ...c, sport, gem: psa, rawTrend, p10Trend, event: eventSoon, score: Math.round(score * 10) / 10, reasons, scpImage: page.image })
-    } catch (e) { log.push(`page ${c.id}: ${e.message}`) }
+    } catch (e) { why.errors++; log.push(`page ${c.id}: ${e.message}`) }
   }
 
   // Top 5, one per player, each with live eBay raw listings to buy.
@@ -2120,7 +2132,7 @@ async function buildSnackPack(userId) {
     const parsed = parseSetProductName(c.name)
     const setWords = setWordsOf(c.console).join(' ')
     const yr = scpSetYear(c.console) || ''
-    const q = [yr, setWords, player, parsed.number ? '#' + parsed.number : '', parsed.parallel].filter(Boolean).join(' ')
+    const q = [yr, setWords, player, parsed.number ? '#' + parsed.number : '', parallelOf(c.name)].filter(Boolean).join(' ')
     let listings = []
     try {
       const hi = Math.ceil(c.raw * 1.2)
@@ -2145,7 +2157,7 @@ async function buildSnackPack(userId) {
   return {
     day: denverDay(), builtAt: new Date().toISOString(), picks,
     rules: { minRaw: SNACK_MIN_RAW, minGemRate: SNACK_MIN_GEM, minPop: SNACK_MIN_POP, multiple: SNACK_MULT, psaFee: BUY_PSA_FEE, shipEst: BUY_SHIP_EST },
-    scanned: { candidates: cands.size, deepChecked: shortlist.length, passedAll: scored.length, sets: setList.length, players: watchPlayers.length },
+    scanned: { candidates: cands.size, deepChecked: shortlist.length, passedAll: scored.length, sets: setList.length, players: watchPlayers.length, filteredOut: why },
     note: 'Down-in-value and upside are based on SportsCardsPro sold-price history, PSA population and the sports calendar — a screening tool, not a price prediction.',
     warnings: log.slice(0, 10),
   }
