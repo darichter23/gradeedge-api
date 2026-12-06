@@ -83,7 +83,7 @@ async function getEbayToken() {
 }
 
 // ── Core eBay Browse API fetcher (still used by /api/comps single-grade lookup + /api/comps/bulk) ─
-async function fetchItems(query, limit, filter) {
+async function fetchItems(query, limit, filter, categoryIds) {
   limit = limit || 100
   const token = await getEbayToken()
   const paramsObj = {
@@ -93,6 +93,7 @@ async function fetchItems(query, limit, filter) {
     fieldgroups: 'MATCHING_ITEMS'
   }
   if (filter) paramsObj.filter = filter
+  if (categoryIds) paramsObj.category_ids = categoryIds // e.g. Sports Trading Card Singles, so jerseys/apparel stay out
   const params = new URLSearchParams(paramsObj)
   const url = `https://api.ebay.com/buy/browse/v1/item_summary/search?${params}`
   console.log('eBay query:', query)
@@ -882,7 +883,7 @@ app.post('/api/watchlist/alerts', requireAuth, async (req, res) => {
       try {
         const query = buildRawQuery(item.player_name, item.year, item.brand, item.card_number, item.parallel)
         const ebayFilter = buildEbayFilter(item.min_price, item.max_price, item.listing_type)
-        const rawItems = await fetchItems(query, 100, ebayFilter)
+        const rawItems = await fetchItems(query, 100, ebayFilter, TCG_SPORTS.includes(item.sport) ? undefined : SPORTS_CARD_CATEGORY)
         let listings = parseItems(rawItems)
         if (item.min_price != null || item.max_price != null) {
           listings = listings.filter(l => {
@@ -1926,7 +1927,11 @@ app.get('/api/buying/player-deals', requireAuth, async (req, res) => {
     const includeGraded = req.query.graded === '1'
     const minPrice = req.query.minPrice ? Number(req.query.minPrice) : null
     const maxPrice = req.query.maxPrice ? Number(req.query.maxPrice) : null
-    const key = JSON.stringify([player, year, brand, cardNum, parallel, includeGraded, minPrice, maxPrice]).toLowerCase()
+    const gemGrader = String(req.query.gemGrader || 'psa').toLowerCase() === 'cgc' ? 'cgc' : 'psa'
+    const numOrNull = v => (v === undefined || v === '' || v === null || !Number.isFinite(Number(v))) ? null : Number(v)
+    const gemMin = numOrNull(req.query.gemMin), gemMax = numOrNull(req.query.gemMax)
+    const gemFilter = gemMin != null || gemMax != null
+    const key = JSON.stringify([player, year, brand, cardNum, parallel, includeGraded, minPrice, maxPrice, gemGrader, gemMin, gemMax]).toLowerCase()
     const hit = dealsCache.get(key)
     if (hit && Date.now() - hit.at < 20 * 60 * 1000 && req.query.refresh !== '1') return res.json({ ...hit.data, cached: true })
 
@@ -1988,21 +1993,52 @@ app.get('/api/buying/player-deals', requireAuth, async (req, res) => {
       if (l.isAuction && value) l.maxBid = Math.max(0, Math.floor(value * 0.85 - (l.ship || 0)))
     }
 
+    // Gem rate per matched card from the SCP card page (PSA or CGC population; SGC/Beckett pop isn't
+    // available free). With a min/max set, ~8 lookups run inline and listings without a known rate are
+    // held back; the rest warm in the background and the panel refreshes itself.
+    const gemOf = pid => {
+      const h = scpPageCache.get(String(pid))
+      if (!h) return undefined
+      const p = h.data.pop && h.data.pop[gemGrader]
+      return p && p.total >= 10 ? { rate: p.rate10, total: p.total, g10: p.g10 } : null
+    }
+    const shownIds = []
+    for (const l of all) if (l.comp && l.comp.productId && !shownIds.includes(String(l.comp.productId))) shownIds.push(String(l.comp.productId))
+    if (gemFilter) {
+      for (const id of shownIds.filter(id => gemOf(id) === undefined).slice(0, 8)) { try { await fetchScpPage(id) } catch (e) { break } }
+    }
+    const gemRest = shownIds.filter(id => gemOf(id) === undefined).slice(0, 40)
+    if (gemRest.length) (async () => { for (const id of gemRest) { try { await fetchScpPage(id) } catch (e) { break } } })()
+    for (const l of all) {
+      const g = l.comp && l.comp.productId ? gemOf(l.comp.productId) : undefined
+      l.gem = g || null
+      l.gemKnown = g !== undefined
+    }
+    const gemOk = l => {
+      if (!gemFilter) return true
+      if (!l.gem) return false
+      if (gemMin != null && l.gem.rate < gemMin) return false
+      if (gemMax != null && l.gem.rate > gemMax) return false
+      return true
+    }
+    const gemPending = gemFilter ? gemRest.length : 0
+
     const soon = Date.now() + 48 * 3600 * 1000
-    const auctionsOut = auctions.filter(l => l.endsAt && new Date(l.endsAt).getTime() <= soon)
+    const auctionsOut = auctions.filter(l => l.endsAt && new Date(l.endsAt).getTime() <= soon && gemOk(l))
       .sort((a, b) => new Date(a.endsAt) - new Date(b.endsAt)).slice(0, 16)
     const rank = { great: 0, good: 1, fair: 2, over: 3, unknown: 4 }
-    const dealsOut = bins.filter(l => l.verdict === 'great' || l.verdict === 'good')
+    const dealsOut = bins.filter(l => (l.verdict === 'great' || l.verdict === 'good') && gemOk(l))
       .sort((a, b) => rank[a.verdict] - rank[b.verdict] || a.pct - b.pct).slice(0, 16)
     const data = {
       player, query: q, checkedAt: new Date().toISOString(),
       auctions: auctionsOut, deals: dealsOut,
-      warming, lookupError, catalogSize: catalog.size,
+      warming: warming + gemPending, lookupError, catalogSize: catalog.size,
+      gem: { grader: gemGrader.toUpperCase(), min: gemMin, max: gemMax, filtering: gemFilter, pending: gemPending },
       counts: { auctionsScanned: auctions.length, binScanned: bins.length, binWithComp: bins.filter(l => l.comp && l.comp.value).length },
       ebaySearchUrl: `https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(q)}&_sacat=${cat || 0}`,
       source: 'Listings: eBay (live). Values: SportsCardsPro sold-price comps.',
     }
-    dealsCache.set(key, { at: warming ? Date.now() - 18 * 60 * 1000 : Date.now(), data })
+    dealsCache.set(key, { at: (warming || gemPending) ? Date.now() - 18 * 60 * 1000 : Date.now(), data })
     if (dealsCache.size > 300) dealsCache.delete(dealsCache.keys().next().value)
     res.json(data)
   } catch (err) {
