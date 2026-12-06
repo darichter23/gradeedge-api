@@ -1719,10 +1719,18 @@ const SNACK_SIZE = 5
 // Exact SportsCardsPro set (console) names; one that SCP doesn't have is skipped quietly.
 const SNACK_FLAGSHIP_SETS = [
   'Baseball Cards 2025 Topps Chrome', 'Baseball Cards 2025 Bowman Chrome', 'Baseball Cards 2025 Bowman Draft',
-  'Baseball Cards 2024 Topps Chrome', 'Baseball Cards 2025 Topps',
+  'Baseball Cards 2025 Topps', 'Baseball Cards 2025 Topps Update', 'Baseball Cards 2024 Topps Chrome',
+  'Baseball Cards 2024 Bowman Chrome', 'Baseball Cards 2024 Bowman Draft', 'Baseball Cards 2024 Topps Chrome Update',
+  'Baseball Cards 2023 Topps Chrome', 'Baseball Cards 2023 Bowman Chrome',
   'Football Cards 2025 Panini Prizm', 'Football Cards 2024 Panini Prizm', 'Football Cards 2025 Donruss Optic',
-  'Basketball Cards 2024 Panini Prizm', 'Basketball Cards 2025 Topps Chrome',
+  'Football Cards 2024 Donruss Optic', 'Football Cards 2025 Panini Select', 'Football Cards 2024 Panini Mosaic',
+  'Football Cards 2025 Topps Chrome',
+  'Basketball Cards 2024 Panini Prizm', 'Basketball Cards 2023 Panini Prizm', 'Basketball Cards 2025 Topps Chrome',
+  'Basketball Cards 2024 Donruss Optic', 'Basketball Cards 2024 Panini Select',
 ]
+const SNACK_MIN_VOL = 8          // SCP sales volume — enough trades for a real price and a PSA pop sample
+const SNACK_MAX_DEEP = 160       // card pages checked per build (2.5s each, cached 24h)
+const SNACK_ENOUGH = 15          // stop deep-checking once this many cards pass every rule
 
 // One shared gate so all new SportsCardsPro traffic stays at ~1 request/second.
 let scpGateChain = Promise.resolve()
@@ -2040,7 +2048,11 @@ function prelimCandidate(c) {
   const allIn = c.raw + BUY_PSA_FEE + BUY_SHIP_EST
   const multiple = c.psa10 / allIn
   if (multiple < SNACK_MULT) return null
-  return { ...c, allIn: Math.round(allIn * 100) / 100, multiple: Math.round(multiple * 100) / 100, prelim: multiple * Math.log(2 + (c.vol || 0)) }
+  // Short prints (/50 and lower) almost never have a usable PSA population sample — skip them.
+  const run = (String(c.name || '').match(/\/\s*(\d{1,4})\b/) || [])[1]
+  if (run && Number(run) <= 50) return null
+  // Cap the multiple in the ranking so a few thin-market outliers can't crowd out liquid cards.
+  return { ...c, allIn: Math.round(allIn * 100) / 100, multiple: Math.round(multiple * 100) / 100, prelim: Math.min(multiple, 6) * Math.log(2 + (c.vol || 0)) }
 }
 
 async function buildSnackPack(userId) {
@@ -2083,16 +2095,20 @@ async function buildSnackPack(userId) {
 
   // Shortlist: best prelim per player, then the top ~40 overall get the full page check.
   const byPlayer = new Map()
-  for (const c of Array.from(cands.values()).filter(c => (c.vol || 0) >= 5).sort((a, b) => b.prelim - a.prelim)) {
+  for (const c of Array.from(cands.values()).filter(c => (c.vol || 0) >= SNACK_MIN_VOL).sort((a, b) => b.prelim - a.prelim)) {
     const pk = extractPlayerNameFromProduct(c.name).toLowerCase()
     const list = byPlayer.get(pk) || []
     if (list.length < 3) { list.push(c); byPlayer.set(pk, list) }
   }
-  const shortlist = Array.from(byPlayer.values()).flat().sort((a, b) => b.prelim - a.prelim).slice(0, 40)
+  const shortlist = Array.from(byPlayer.values()).flat().sort((a, b) => b.prelim - a.prelim).slice(0, SNACK_MAX_DEEP)
 
   const scored = []
+  const mild = []
+  let deepChecked = 0
   const why = { noPop: 0, lowPop: 0, lowGem: 0, noHistory: 0, notDown: 0, errors: 0 }
   for (const c of shortlist) {
+    if (scored.length >= SNACK_ENOUGH) break
+    deepChecked++
     try {
       const page = await fetchScpPage(c.id)
       const psa = page.pop && page.pop.psa
@@ -2105,26 +2121,32 @@ async function buildSnackPack(userId) {
       const offHigh = rawTrend.offHighPct != null ? rawTrend.offHighPct : 0
       const vs3 = rawTrend.vs3moPct != null ? rawTrend.vs3moPct : 0
       const isDown = offHigh <= -8 || vs3 <= -5
-      if (!isDown) { why.notDown++; continue }
+      // Fallback pool: passes every hard rule ($50+ raw, 40%+ gem, 2x) with a milder dip.
+      const p10Off = p10Trend && p10Trend.offHighPct != null ? p10Trend.offHighPct : 0
+      const isMild = !isDown && (offHigh <= -3 || p10Off <= -8)
+      if (!isDown && !isMild) { why.notDown++; continue }
       const sport = sportOfConsole(c.console)
       const ev = nextEventForSport(sport)
       const eventSoon = ev && ev.daysUntil <= 120 ? ev : null
       const dip = Math.min(60, Math.abs(Math.min(offHigh, vs3)))
       const score = dip * 0.6 + (c.multiple - SNACK_MULT) * 12 + (psa.rate10 - SNACK_MIN_GEM) * 0.4 + Math.min(10, Math.log(1 + (c.vol || 0)) * 2) + (eventSoon ? 6 : 0)
       const reasons = []
+      if (isMild) reasons.push(p10Off <= -8 && offHigh > -3 ? `Mild dip — PSA 10s are ${Math.abs(p10Off)}% off their 6-month high` : 'Mild dip')
       if (rawTrend.offHighPct != null && rawTrend.offHighPct < 0) reasons.push(`Raw is ${Math.abs(rawTrend.offHighPct)}% below its 6-month high`)
       if (rawTrend.vs3moPct != null && rawTrend.vs3moPct < 0) reasons.push(`down ${Math.abs(rawTrend.vs3moPct)}% vs 3 months ago`)
       reasons.push(`${psa.rate10}% PSA 10 rate (${psa.g10.toLocaleString()} of ${psa.total.toLocaleString()} graded)`)
       reasons.push(`PSA 10 ≈ ${c.multiple}× your all-in cost`)
       if (eventSoon) reasons.push(`${eventSoon.name} in ${eventSoon.daysUntil} days`)
-      scored.push({ ...c, sport, gem: psa, rawTrend, p10Trend, event: eventSoon, score: Math.round(score * 10) / 10, reasons, scpImage: page.image })
+      const row = { ...c, sport, gem: psa, rawTrend, p10Trend, event: eventSoon, score: Math.round(score * 10) / 10, reasons, scpImage: page.image, dip: isMild ? 'mild' : 'down' }
+      if (isMild) mild.push(row); else scored.push(row)
     } catch (e) { why.errors++; log.push(`page ${c.id}: ${e.message}`) }
   }
 
   // Top 5, one per player, each with live eBay raw listings to buy.
   const picks = []
   const usedPlayers = new Set()
-  for (const c of scored.sort((a, b) => b.score - a.score)) {
+  const ranked = [...scored.sort((a, b) => b.score - a.score), ...mild.sort((a, b) => b.score - a.score)]
+  for (const c of ranked) {
     if (picks.length >= SNACK_SIZE) break
     const player = extractPlayerNameFromProduct(c.name)
     if (usedPlayers.has(player.toLowerCase())) continue
@@ -2144,7 +2166,7 @@ async function buildSnackPack(userId) {
       listings = listings.slice(0, 3)
     } catch (e) { log.push(`ebay ${q}: ${e.message}`) }
     picks.push({
-      productId: c.id, player, card: c.name, set: c.console, sport: c.sport, source: c.source,
+      productId: c.id, player, card: c.name, dip: c.dip, set: c.console, sport: c.sport, source: c.source,
       raw: c.raw, psa9: c.psa9, psa10: c.psa10, allIn: c.allIn, multiple: c.multiple,
       gemRate: c.gem.rate10, pop: { total: c.gem.total, g10: c.gem.g10, g9: c.gem.g9 },
       rawTrend: c.rawTrend, p10Trend: c.p10Trend, event: c.event, score: c.score, reasons: c.reasons,
@@ -2157,7 +2179,7 @@ async function buildSnackPack(userId) {
   return {
     day: denverDay(), builtAt: new Date().toISOString(), picks,
     rules: { minRaw: SNACK_MIN_RAW, minGemRate: SNACK_MIN_GEM, minPop: SNACK_MIN_POP, multiple: SNACK_MULT, psaFee: BUY_PSA_FEE, shipEst: BUY_SHIP_EST },
-    scanned: { candidates: cands.size, deepChecked: shortlist.length, passedAll: scored.length, sets: setList.length, players: watchPlayers.length, filteredOut: why },
+    scanned: { candidates: cands.size, deepChecked, passedAll: scored.length, mildDip: mild.length, sets: setList.length, players: watchPlayers.length, filteredOut: why },
     note: 'Down-in-value and upside are based on SportsCardsPro sold-price history, PSA population and the sports calendar — a screening tool, not a price prediction.',
     warnings: log.slice(0, 10),
   }
