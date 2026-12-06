@@ -1820,13 +1820,13 @@ function mapListing(it) {
 // Grade printed in a listing title → which comp tier it should be valued against.
 function listingTier(title) {
   const t = String(title || '').toUpperCase()
-  const m = t.match(/\b(PSA|BGS|SGC|CGC|BECKETT|TAG|HGA)\s*(GEM\s*(?:MT|MINT)\s*)?(10|9\.5|9|8\.5|8|7|6|5|4|3|2|1)\b/)
+  const m = t.match(/\b(PSA|BGS|SGC|CGC|BECKETT|TAG|HGA|ISA|GMA|KSA|MNT|AGS|PGI|CSG)\s*(GEM\s*(?:MT|MINT)\s*)?(10|9\.5|9|8\.5|8|7|6|5|4|3|2|1)\b/)
   if (m) {
     if (m[1] === 'PSA' && m[3] === '10') return { tier: 'psa10', label: 'PSA 10' }
     if (m[1] === 'PSA' && m[3] === '9') return { tier: 'psa9', label: 'PSA 9' }
     return { tier: null, label: `${m[1]} ${m[3]}` }
   }
-  if (/\b(PSA|BGS|SGC|CGC|GRADED|SLAB|SLABBED)\b/.test(t)) return { tier: null, label: 'Graded' }
+  if (/\b(PSA|BGS|SGC|CGC|ISA|GMA|KSA|MNT|AGS|PGI|CSG|GRADED|SLAB|SLABBED)\b/.test(t) || /GEM\s*(MT|MINT)\s*10/.test(t)) return { tier: null, label: 'Graded' }
   return { tier: 'raw', label: 'Raw' }
 }
 
@@ -1934,15 +1934,26 @@ app.get('/api/buying/player-deals', requireAuth, async (req, res) => {
     if (year || brand || cardNum) addProducts(await scpSearchCached(player))
     const all = [...auctions, ...bins]
     const match = l => bestProductFor(l.title, Array.from(catalog.values()))
-    const unmatched = all.filter(l => !match(l)).sort((a, b) => b.price - a.price)
-    const tried = new Set()
-    for (const l of unmatched) {
-      if (tried.size >= 6) break
+    // Priority: auctions ending in 48h (what the user sees), then Buy It Now by price. Each unique
+    // title-derived query is one SCP search; ~12 run inline, the rest warm the cache in the background
+    // so the next refresh matches more listings.
+    const soonMs = Date.now() + 48 * 3600 * 1000
+    const prioritized = [
+      ...auctions.filter(l => l.endsAt && new Date(l.endsAt).getTime() <= soonMs),
+      ...bins.slice().sort((a, b) => b.price - a.price),
+    ]
+    const queue = []
+    for (const l of prioritized) {
+      if (match(l)) continue
       const qq = titleToScpQuery(l.title, player)
-      if (tried.has(qq) || match(l)) continue
-      tried.add(qq)
+      if (qq && !queue.includes(qq)) queue.push(qq)
+    }
+    const inline = queue.slice(0, 12), later = queue.slice(12, 60)
+    for (const qq of inline) {
       try { addProducts(await scpSearchCached(qq)) } catch (e) { break }
     }
+    const warming = later.filter(qq => !scpSearchCache.has(qq.trim().toLowerCase())).length
+    if (warming) (async () => { for (const qq of later) { try { await scpSearchCached(qq) } catch (e) { break } } })()
     const pricedIds = new Set()
     for (const l of all) {
       const prod = match(l)
@@ -1969,11 +1980,12 @@ app.get('/api/buying/player-deals', requireAuth, async (req, res) => {
     const data = {
       player, query: q, checkedAt: new Date().toISOString(),
       auctions: auctionsOut, deals: dealsOut,
+      warming,
       counts: { auctionsScanned: auctions.length, binScanned: bins.length, binWithComp: bins.filter(l => l.comp && l.comp.value).length },
       ebaySearchUrl: `https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(q)}&_sacat=${cat || 0}`,
       source: 'Listings: eBay (live). Values: SportsCardsPro sold-price comps.',
     }
-    dealsCache.set(key, { at: Date.now(), data })
+    dealsCache.set(key, { at: warming ? Date.now() - 18 * 60 * 1000 : Date.now(), data })
     if (dealsCache.size > 300) dealsCache.delete(dealsCache.keys().next().value)
     res.json(data)
   } catch (err) {
