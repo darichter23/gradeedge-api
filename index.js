@@ -244,113 +244,137 @@ function extractPlayerNameFromProduct(productName) {
     .trim()
 }
 
-// Look up a single card's full multi-grade comp set from SportsCardsPro.
-// Two sequential API calls (search then detail) — internally paced to respect SCP's 1 req/sec limit.
-async function fetchTiersFromSCP(card) {
-  const brandFull = card.brand_parallel ? String(card.brand_parallel).trim().replace(/\s+/g, ' ') : ''
-  const parallelName = card.parallel ? String(card.parallel).trim() : ''
-  const playerName = card.player_name || ''
-  const yearStr = card.year || ''
-  const cardNumStr = card.card_number ? '#' + String(card.card_number).replace(/^#/, '') : ''
-  const lastName = playerName.trim().split(/\s+/).pop() || ''
-
-  // Try progressively broader queries so an unusual brand/parallel wording or a card-number
-  // format mismatch doesn't zero out comps that genuinely exist on SportsCardsPro.
-  const brandOnly = card.brand ? String(card.brand).trim() : ''
-
-  // Try queries in the same word order the card actually reads (year, set/brand, player,
-  // parallel, number) before falling back to however our own form groups those fields. This
-  // lets SCP's own search relevance match the product as a whole instead of us assuming its
-  // product-name/console-name fields are laid out a particular way.
-  const attemptParts = [
-    [yearStr, brandOnly, playerName, parallelName, cardNumStr],
-    [yearStr, brandFull, playerName, cardNumStr],
-    [yearStr, brandFull, playerName],
-    [yearStr, playerName],
-  ]
-
-  const seen = new Set()
-  let lastQuery = ''
-  for (const parts of attemptParts) {
-    const q = parts.filter(Boolean).join(' ').trim()
-    if (!q || seen.has(q)) continue
-    seen.add(q)
-    lastQuery = q
-
-    const search = await scpFetch('products', { q })
-    if (search.status === 'success' && search.products?.length) {
-      // Guard against SCP's search returning an unrelated player's card for a shared insert
-      // set/card-number — require the player's last name to actually appear in the product.
-      const nameMatches = lastName
-        ? search.products.filter(p => String(p['product-name'] || '').toLowerCase().includes(lastName.toLowerCase()))
-        : search.products
-      const pool = nameMatches.length ? nameMatches : (lastName ? [] : search.products)
-
-      if (pool.length) {
-let best = pool[0]
-const isParallelProduct = name => /\[[^\]]+\]/.test(String(name || ''))
-const brandLower = brandFull.toLowerCase()
-const parallelLower = parallelName.toLowerCase()
-// Prefer matching on the product's own set/console name when we know the specific insert or
-// parallel (e.g. "X Bob Ross") — many inserts are cataloged as their own separate SCP set rather
-// than a bracketed parallel of a base card, so this catches cases the bracket check below misses.
-const withMatchingConsole = parallelLower
-? pool.filter(p => String(p['console-name'] || '').toLowerCase().includes(parallelLower))
-: []
-const withMatchingParallel = pool.filter(p => {
-const m = String(p['product-name'] || '').match(/\[([^\]]+)\]/)
-return m && brandLower.includes(m[1].toLowerCase())
-})
-if (withMatchingConsole.length) {
-best = withMatchingConsole[0]
-} else if (withMatchingParallel.length) {
-best = withMatchingParallel[0]
-} else {
-const base = pool.filter(p => !isParallelProduct(p['product-name']))
-if (base.length) best = base[0]
+// ── Strict card matcher ─────────────────────────────────────────────────────
+// Scores SportsCardsPro products against the details typed on the card. Player, sport and card
+// number are hard requirements; set and parallel words must line up. Returning "no exact match"
+// (with close options) is always better than pricing a different card.
+const CM_COLORS = ['red','blue','green','gold','orange','purple','pink','black','white','silver','aqua','teal','yellow','bronze','copper','platinum','magenta','fuchsia','neon','rose','camo','sepia','lime','navy','violet','rainbow']
+const CM_FINISH = new Set([...CM_COLORS, 'auto','mini','patch','relic','xfractor','superfractor','wave','shimmer','geometric','pulsar','raywave','mojo','lava','speckle','atomic','sapphire','ice','scope','disco','hyper','velocity','sandglitter','glitter','diamond','burst','tiger','zebra','checkerboard','logofractor','reptilian','snakeskin','fireworks','negative','mosaic','fluorescent','marble','sparkle','laser'])
+const CM_WEAK = new Set(['refractor','prizm','foil','holo','holofoil','parallel','insert','base','rc','rookie','the','of','and','a','in','card','edition','variation','sp','ssp','numbered','nba','nfl','mlb','basketball','football','baseball','hockey','soccer','box','mega','megabox','hobby','retail','blaster'])
+const CM_SPORTS = ['baseball', 'basketball', 'football', 'hockey', 'soccer']
+function cmTokens(s) {
+  return String(s || '')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase()
+    .replace(/['’]/g, '').replace(/x[\s-]?fractor/g, 'xfractor').replace(/super[\s-]?fractor/g, 'superfractor').replace(/ray[\s-]?wave/g, 'raywave')
+    .split(/[^a-z0-9]+/).filter(Boolean)
+    .map(w => /^(autographs?|autos?|signatures?|signed|signings?)$/.test(w) ? 'auto' : w)
+    .map(w => (w.length > 3 && w.endsWith('s') && !w.endsWith('ss')) ? w.slice(0, -1) : w)
 }
-if (cardNumStr) {
-const digits = cardNumStr.replace(/[^A-Za-z0-9]/g, '')
-const noParallelPool = pool.filter(p => !isParallelProduct(p['product-name']))
-const candidatePool = withMatchingConsole.length ? withMatchingConsole : (withMatchingParallel.length ? withMatchingParallel : (noParallelPool.length ? noParallelPool : pool))
-// Require the card number as a standalone token (not adjacent to other alphanumerics) so a short
-// number like "#1" can't match by being a substring of an unrelated "#21", "/99" print run, etc.
-const numBoundaryRe = digits ? new RegExp(`(?<![A-Za-z0-9])${digits}(?![A-Za-z0-9])`, 'i') : null
-const withNum = numBoundaryRe ? candidatePool.find(p => numBoundaryRe.test(String(p['product-name'] || ''))) : null
-if (withNum) best = withNum
-}
-
-await new Promise(r => setTimeout(r, 1100)) // respect SCP rate limit between the two calls
-
-        const detail = await scpFetch('product', { id: best.id })
-        if (detail.status === 'success') {
-          return {
-            matched: true,
-            query: q,
-            matchedProduct: detail['product-name'],
-            matchedSet: detail['console-name'],
-            productId: detail.id,
-            raw: centsToDollars(detail['loose-price']),
-            psa8: centsToDollars(detail['new-price']),
-            psa9: centsToDollars(detail['graded-price']),
-            psa10: centsToDollars(detail['manual-only-price']),
-            bgs10: centsToDollars(detail['bgs-10-price']),
-            cgc10: centsToDollars(detail['condition-17-price']),
-            sgc10: centsToDollars(detail['condition-18-price']),
-            // Extra SCP grade columns (PriceCharting API docs): 9.5 is any-grader, 19/20 are grader-specific 10s.
-            grade95: centsToDollars(detail['box-only-price']),
-            cgcPristine: centsToDollars(detail['condition-19-price']),
-            bgsBlack: centsToDollars(detail['condition-20-price']),
-            salesVolume: detail['sales-volume'] ?? null,
-          }
-        }
-      }
-    }
-
-    await new Promise(r => setTimeout(r, 1100)) // pace next attempt within SCP rate limit
+const cmNum = n => String(n || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^0+(?=\d)/, '')
+const cmNameTokens = n => cmTokens(String(n || '').toLowerCase()).filter(w => !/^(jr|sr|ii|iii|iv)$/.test(w))
+function scoreCardMatch(card, prod) {
+  const name = String(prod['product-name'] || ''), consoleName = String(prod['console-name'] || '')
+  const last = cmNameTokens(card.player).pop()
+  if (last && !cmTokens(name.replace(/\[[^\]]*\]/g, ' ').toLowerCase()).includes(last)) return null
+  const pNum = (name.match(/#(\S+)/) || [])[1]
+  if (card.cardNum && cmNum(pNum) !== cmNum(card.cardNum)) return null
+  const pSport = CM_SPORTS.find(s => consoleName.toLowerCase().includes(s)), cSport = String(card.sport || '').toLowerCase()
+  if (pSport && CM_SPORTS.includes(cSport) && pSport !== cSport) return null
+  let score = 0, strong = 0, soft = 0
+  const py = (consoleName.match(/\b(19|20)\d{2}\b/) || [])[0]
+  if (card.year && py) {
+    // Season sports straddle two years (SCP files 2025-26 as 2025), so one year off is tolerated.
+    const d = Math.abs(parseInt(py, 10) - parseInt(card.year, 10))
+    if (d > 1) return null
+    score += d ? 0 : 4
   }
+  const setT = [...new Set(cmTokens(consoleName.replace(/^[A-Za-z]+\s+Cards\s+/i, '').replace(/\([^)]*\)/g, ' ').replace(/\b(19|20)\d{2}\b/, ' ')))]
+  const parT = [...new Set((name.match(/\[([^\]]+)\]/g) || []).flatMap(t => cmTokens(t)))].filter(w => !/^(rc|sp|ssp)$/.test(w))
+  const brandT = [...new Set(cmTokens(String(card.brand || '').replace(/\b(19|20)\d{2}\b/, ' ')))]
+  const varT = [...new Set([...cmTokens(card.parallel), ...(card.signature ? ['auto'] : [])])]
+  const all = new Set([...brandT, ...varT])
+  for (const w of setT) {
+    if (all.has(w)) score += CM_WEAK.has(w) ? 0.5 : 3
+    else if (w === 'auto' || w === 'relic' || w === 'patch') { score -= 6; strong++ }
+    else if (!CM_WEAK.has(w)) { score -= 2; soft++ }
+  }
+  for (const w of parT) {
+    if (varT.includes(w) || (all.has(w) && !setT.includes(w))) score += CM_WEAK.has(w) ? 1.5 : 4
+    else if (CM_WEAK.has(w)) score -= 1
+    else { score -= 6; strong++ }
+  }
+  for (const w of brandT) if (!setT.includes(w) && !CM_WEAK.has(w)) { score -= 4; soft++; if (CM_COLORS.includes(w) && !parT.includes(w)) strong++ }
+  for (const w of varT) if (!parT.includes(w) && !setT.includes(w)) {
+    if (CM_FINISH.has(w)) { score -= 6; strong++ } else if (CM_WEAK.has(w)) score -= 0.5; else { score -= 2; soft++ }
+  }
+  // Without a card number the set has to agree completely before we trust it.
+  if (!card.cardNum && soft) strong++
+  // A name + number coincidence in some other product line is not a match.
+  const lineWords = brandT.filter(w => !CM_WEAK.has(w) && !CM_COLORS.includes(w))
+  if (lineWords.length && lineWords.filter(w => setT.includes(w)).length < Math.ceil(lineWords.length / 2)) strong++
+  return { score, strong, soft, year: py ? parseInt(py, 10) : null, num: pNum || null }
+}
+function rankCardMatches(card, products) {
+  const seen = new Set()
+  const ranked = (products || []).filter(p => { const k = p.id || p['product-name'] + p['console-name']; if (seen.has(k)) return false; seen.add(k); return true })
+    .map(p => ({ p, ...(scoreCardMatch(card, p) || { score: null }) })).filter(r => r.score !== null)
+    .sort((a, b) => a.strong - b.strong || b.score - a.score)
+  const top = ranked[0]
+  let exact = !!top && top.strong === 0
+  // Different card numbers tied at the top (no number typed) = can't tell which card it is.
+  if (exact && !card.cardNum && ranked.some(r => r !== top && r.strong === 0 && r.score >= top.score - 0.5 && r.num !== top.num)) exact = false
+  return { ranked, best: exact ? top : null }
+}
 
-  return { matched: false, query: lastQuery }
+// Runs the searches most likely to surface the exact card first. SCP's search works best as
+// "Player #Number Set"; leading with the year hides cards filed under the other half of a season.
+async function findScpCard(card, maxQueries = 4) {
+  const num = card.cardNum ? '#' + String(card.cardNum).trim().replace(/^#/, '') : ''
+  const player = String(card.player || '').trim(), brand = String(card.brand || '').trim(), parallel = String(card.parallel || '').trim()
+  const attempts = (num
+    ? [[player, num, brand, parallel], [player, num, brand], [player, num], [card.year, brand, player, parallel]]
+    : [[card.year, brand, player, parallel], [brand, player, parallel], [card.year, brand, player]])
+    .map(parts => parts.filter(Boolean).join(' ').replace(/\s+/g, ' ').trim())
+  let pool = [], ranked = [], best = null, query = ''
+  for (const q of [...new Set(attempts)].filter(Boolean).slice(0, maxQueries)) {
+    query = q
+    pool = pool.concat(await withRetry429(() => scpSearchCached(q), [2500, 5000]))
+    const r = rankCardMatches(card, pool)
+    ranked = r.ranked; best = r.best
+    if (best && best.soft === 0) break
+  }
+  return { best, ranked, query }
+}
+const cmOption = r => ({ id: r.p.id, product: r.p['product-name'], set: r.p['console-name'] })
+function scpTierPrices(detail) {
+  return {
+    matchedProduct: detail['product-name'],
+    matchedSet: detail['console-name'],
+    productId: detail.id,
+    raw: centsToDollars(detail['loose-price']),
+    psa8: centsToDollars(detail['new-price']),
+    psa9: centsToDollars(detail['graded-price']),
+    psa10: centsToDollars(detail['manual-only-price']),
+    bgs10: centsToDollars(detail['bgs-10-price']),
+    cgc10: centsToDollars(detail['condition-17-price']),
+    sgc10: centsToDollars(detail['condition-18-price']),
+    // Extra SCP grade columns (PriceCharting API docs): 9.5 is any-grader, 19/20 are grader-specific 10s.
+    grade95: centsToDollars(detail['box-only-price']),
+    cgcPristine: centsToDollars(detail['condition-19-price']),
+    bgsBlack: centsToDollars(detail['condition-20-price']),
+    salesVolume: detail['sales-volume'] ?? null,
+  }
+}
+const scpProduct = id => withRetry429(() => scpFetchGated('product', { id }), [2500, 5000])
+
+// Look up one card's multi-grade comps. Prices come back only when the product matches the typed
+// details; otherwise the closest cards are returned as options for the user to choose from.
+async function fetchTiersFromSCP(card) {
+  if (card.scp_product_id) {
+    const chosen = await scpProduct(String(card.scp_product_id))
+    if (chosen.status === 'success') return { matched: true, query: 'chosen card', confirmed: true, options: [], ...scpTierPrices(chosen) }
+  }
+  const want = {
+    player: card.player_name, year: card.year, sport: card.sport, signature: !!card.signature,
+    brand: card.brand || card.brand_parallel, parallel: card.brand ? card.parallel : '', cardNum: card.card_number,
+  }
+  const { best, ranked, query } = await findScpCard(want)
+  const options = ranked.filter(r => r !== best).slice(0, 6).map(cmOption)
+  if (!best) return { matched: false, query, options }
+  const detail = await scpProduct(best.p.id)
+  if (detail.status !== 'success') return { matched: false, query, options: [cmOption(best), ...options] }
+  return { matched: true, query, confirmed: best.soft === 0, options, ...scpTierPrices(detail) }
 }
 
 // Build a sparkline-compatible weekly trend from our own stored comp_history snapshots.
@@ -558,7 +582,7 @@ function computeSellSignal(card) {
 
 // ── Routes ──────────────────────────────────────────────────────────────────
 app.get('/', (req, res) => {
-  res.json({ status: 'GradeEdge API running', version: '8.9.0' })
+  res.json({ status: 'GradeEdge API running', version: '8.10.0' })
 })
 
 // Single-grade comp (used by edit modal / LiveCompFetcher) — still eBay-based for now.
@@ -645,10 +669,12 @@ app.post('/api/comps/tiers', requireAuth, async (req, res) => {
         psa10: { query: scp.query, median: null, count: 0, filteredCount: 0, items: [], weeklyTrend: buildWeeklyTrendFromHistory(history, 'psa10') },
         source: 'SportsCardsPro',
         matched: false,
+        options: scp.options || [],
       })
     }
 
     res.json({
+      productId: scp.productId, confirmed: scp.confirmed, options: scp.options || [],
       raw: { query: scp.query, median: scp.raw, count: scp.salesVolume || 0, filteredCount: scp.salesVolume || 0, items: [], weeklyTrend: buildWeeklyTrendFromHistory(history, 'raw') },
       psa9: { query: scp.query, median: scp.psa9, count: scp.salesVolume || 0, filteredCount: scp.salesVolume || 0, items: [], weeklyTrend: buildWeeklyTrendFromHistory(history, 'psa9') },
       psa10: { query: scp.query, median: scp.psa10, count: scp.salesVolume || 0, filteredCount: scp.salesVolume || 0, items: [], weeklyTrend: buildWeeklyTrendFromHistory(history, 'psa10') },
@@ -899,7 +925,7 @@ app.post('/api/watchlist/alerts', requireAuth, async (req, res) => {
           benchmarkSource = 'target price'
         } else {
           try {
-            const scp = await fetchTiersFromSCP({ player_name: item.player_name, brand_parallel: [item.brand, item.parallel].filter(Boolean).join(' '), card_number: item.card_number || '', year: item.year || '' })
+            const scp = await fetchTiersFromSCP({ player_name: item.player_name, brand: item.brand || '', parallel: item.parallel || '', brand_parallel: [item.brand, item.parallel].filter(Boolean).join(' '), card_number: item.card_number || '', year: item.year || '' })
             if (scp.matched && scp.raw) { benchmark = scp.raw; benchmarkSource = 'market comp' }
           } catch (e) { /* no SCP match — fall back to unranked listings below */ }
         }
@@ -938,7 +964,7 @@ const CARD_ID_GUIDE = `Identify this trading card as precisely as possible. Read
 
 Field definitions — follow these exactly:
 - "player": the athlete's full name as printed. For multi-player cards, the first-listed player.
-- "year": the SET year as a 4-digit number. Use the year in the product name or copyright line (e.g. "2024 Topps", "© 2023 Panini"). If the copyright year and the product-name year differ, prefer the product name. If no year is printed anywhere, estimate from the design and set confidence to "low".
+- "year": the SET year as a 4-digit number. Use the year in the product name or copyright line (e.g. "2024 Topps", "© 2023 Panini"). If the copyright year and the product-name year differ, prefer the product name. For a season that spans two years ("2025-26"), use the FIRST year. If no year is printed anywhere, estimate from the design and set confidence to "low".
 - "brand": the manufacturer PLUS product line exactly as it appears on the card, without the year — e.g. "Topps Chrome", "Topps Series 1", "Bowman Chrome", "Panini Prizm", "Panini Select", "Panini Mosaic", "Donruss Optic", "Upper Deck Series 1". Never just "Topps" or "Panini" alone when the product line is visible.
 - "setName": the specific insert or subset name if this is NOT a base card (e.g. "1989 Topps Baseball", "All Aces", "Kaboom!", "Downtown", "Color Blast"). For a plain base card, repeat the brand value.
 - "parallel": the parallel/variation as printed or as visible from the card's finish — Refractor, X-Fractor, Sapphire, Silver Prizm, Gold, Blue Wave, Pink, Mojo, Holo, etc. Include the color when there is one ("Gold Refractor", "Red Prizm"). Serial-numbered cards are almost always a parallel — if you see "x/99"-style numbering, parallel must not be null. Use null ONLY when the card is clearly a plain base card with no special finish or color.
@@ -957,12 +983,9 @@ Do not pad fields with guesses to look complete — a null is far more useful to
 const CARD_ID_JSON = '{"player":"name","year":2024,"brand":"manufacturer + product line","setName":"insert/subset name or brand","parallel":"parallel or null","cardNum":"card number or null","sport":"Baseball|Basketball|Football|Hockey|Soccer|Other","team":"team name","rookie":false,"autograph":false,"serialNumber":"x/y or null","grader":"PSA|BGS|SGC|CGC or null","grade":null,"certNum":null,"confidence":"high|medium|low","confidenceReason":"brief reason"}'
 
 // ── Catalog cross-check for scans ───────────────────────────────────────────
-// Claude Vision reads the big text (player, brand, parallel) reliably but the year and card number
-// live in tiny print, usually on the back, and front-only phone photos simply don't resolve them.
-// Rather than squinting harder, confirm the identification against the SportsCardsPro catalog:
-// SCP product names carry the card number ("Victor Wembanyama #221") and the set/console name
-// carries the year ("2025 Topps Chrome"). If exactly one catalog product fits what Vision read,
-// its year/number are the truth and overwrite Vision's guess (or fill its null).
+// Confirms a scan against the SportsCardsPro catalog with the same strict matcher the comps use.
+// It can correct the year or fill in a missing card number, but only from an exact match, and it
+// never replaces a card number that was actually read off the card.
 function scpSetYear(consoleName) {
   const m = String(consoleName || '').match(/\b(19|20)\d{2}\b/)
   return m ? parseInt(m[0], 10) : null
@@ -973,61 +996,35 @@ function scpProductNum(productName) {
 }
 async function catalogCrossCheck(card) {
   const out = { applied: [], candidates: [], note: null }
+  if (!card) return out
   try {
-    if (!card || !card.player || !process.env.SPORTSCARDSPRO_API_TOKEN) return out
-    const player = String(card.player).trim()
-    const lastName = player.split(/\s+/).pop().toLowerCase()
-    const brand = card.brand ? String(card.brand).trim() : ''
-    const parallel = card.parallel ? String(card.parallel).trim() : ''
-    const year = card.year ? String(card.year) : ''
-    const queries = [[year, brand, player].filter(Boolean).join(' '), [brand, player].filter(Boolean).join(' ')]
-    let products = []
-    for (const q of [...new Set(queries)]) {
-      if (!q) continue
-      const search = await scpFetch('products', { q })
-      if (search.status === 'success' && search.products?.length) { products = search.products; out.query = q; break }
-      await new Promise(r => setTimeout(r, 1100))
-    }
-    if (!products.length) return out
-
-    // Keep only this player's cards; prefer products whose set name contains the brand words.
-    const brandWords = brand.toLowerCase().split(/\s+/).filter(w => w.length > 2)
-    let pool = products.filter(p => String(p['product-name'] || '').toLowerCase().includes(lastName))
-    const brandPool = pool.filter(p => { const c = String(p['console-name'] || '').toLowerCase(); return brandWords.every(w => c.includes(w)) })
-    if (brandPool.length) pool = brandPool
-    if (year) { const yp = pool.filter(p => scpSetYear(p['console-name']) === parseInt(year, 10)); if (yp.length) pool = yp }
-    if (!pool.length) return out
-
-    // Parallels are bracketed on SCP ("[Blue X-Fractor]") — match them if Vision saw one.
-    const parLower = parallel.toLowerCase()
-    const parPool = parLower ? pool.filter(p => String(p['product-name'] || '').toLowerCase().includes(`[${parLower}]`)) : []
-    const basePool = pool.filter(p => !/\[[^\]]+\]/.test(String(p['product-name'] || '')))
-    const chosen = parPool.length ? parPool : (basePool.length ? basePool : pool)
-
-    const nums = [...new Set(chosen.map(p => scpProductNum(p['product-name'])).filter(Boolean))]
-    const years = [...new Set(chosen.map(p => scpSetYear(p['console-name'])).filter(Boolean))]
-    out.candidates = chosen.slice(0, 6).map(p => ({ id: p.id, product: p['product-name'], set: p['console-name'] }))
-
-    // Year: catalog wins whenever the matched set has a single year.
-    if (years.length === 1 && years[0] !== card.year) { card.year = years[0]; out.applied.push('year') }
-    // Card number: fill a null, or correct a read that matches no catalog product for this set.
-    const visionNum = card.cardNum ? String(card.cardNum).replace(/^#/, '') : null
-    if (nums.length === 1) {
-      if (!visionNum || visionNum.toLowerCase() !== nums[0].toLowerCase()) { card.cardNum = nums[0]; out.applied.push('cardNum') }
-    } else if (nums.length > 1 && visionNum) {
-      const hit = nums.find(n => n.toLowerCase() === visionNum.toLowerCase())
-      if (!hit) { out.note = `Card # ${visionNum} not found in ${chosen[0]['console-name']} — catalog has ${nums.slice(0, 6).join(', ')}` }
-    } else if (nums.length > 1 && !visionNum) {
-      out.note = `Several ${player} cards in ${chosen[0]['console-name']} (#${nums.slice(0, 6).join(', #')}) — pick the number from the back of the card`
-    }
-    if (out.applied.length) {
-      card.confidence = card.confidence === 'low' ? 'medium' : card.confidence
-      card.confidenceReason = `${card.confidenceReason || ''} Catalog-confirmed ${out.applied.join(' + ')} against SportsCardsPro (${chosen[0]['console-name']}).`.trim()
+    if (card.player && process.env.SPORTSCARDSPRO_API_TOKEN) {
+      const variation = [card.setName, card.parallel].filter(Boolean).join(' ')
+      const { best, ranked, query } = await findScpCard({ player: card.player, year: card.year, brand: card.brand, parallel: variation, cardNum: card.cardNum, sport: card.sport, signature: !!card.autograph }, 2)
+      out.query = query
+      out.candidates = ranked.slice(0, 6).map(cmOption)
+      if (best && best.soft === 0) {
+        if (best.year && best.year !== Number(card.year)) { card.year = best.year; out.applied.push('year') }
+        if (!card.cardNum && best.num) { card.cardNum = best.num; out.applied.push('cardNum') }
+        card.confidenceReason = `${card.confidenceReason || ''} Catalog match: ${best.p['product-name']} (${best.p['console-name']}).`.trim()
+      } else {
+        out.note = card.cardNum ? `Could not confirm #${card.cardNum} in the price catalog. Please check the details.` : 'No card number was readable. Add a back photo or type it in.'
+        if (card.confidence === 'high') card.confidence = 'medium'
+        card.confidenceReason = `${card.confidenceReason || ''} ${out.note}`.trim()
+      }
     }
   } catch (e) {
     console.error('[Scan] catalog cross-check failed:', e.message)
   }
+  applyVariation(card)
   return out
+}
+// The app's Parallel / Variation box holds the insert name plus the color/finish
+// ("Stratospheric Stars Green Refractor"), so build it from both fields.
+function applyVariation(card) {
+  const have = new Set([...cmTokens(card.brand), ...cmTokens(card.parallel)])
+  const extra = cmTokens(card.setName).filter(w => !have.has(w) && !/^\d{4}$/.test(w) && !['base', 'set', 'card'].includes(w))
+  if (extra.length) card.parallel = [String(card.setName).trim(), card.parallel].filter(Boolean).join(' ')
 }
 
 // ── AI Card Scanner ─────────────────────────────────────────────────────────
@@ -1061,14 +1058,11 @@ app.post('/api/scan', requireAuth, aiLimiter, upload.fields([{ name: 'image', ma
       + '\n\nReturn ONLY valid JSON with no markdown, in exactly this shape: ' + CARD_ID_JSON
     })
 
-    const message = await anthropic.messages.create({
-      model: 'claude-sonnet-5', max_tokens: 700,
-      messages: [{ role: 'user', content }]
-    })
-    const responseText = message.content[0].text.trim()
+    const out = await askModel(content, 1500)
+    if (out.refused) return res.status(422).json({ error: 'The AI could not read this photo. Try a clearer, well-lit photo of the card.' })
     let cardData
-    try { const m = responseText.match(/\{[\s\S]*\}/); cardData = JSON.parse(m ? m[0] : responseText) }
-    catch (e) { return res.status(500).json({ error: 'Could not parse card data', raw: responseText }) }
+    try { cardData = extractJson(out.text) }
+    catch (e) { console.error('[Scan] unparseable reply:', out.text.slice(0, 300)); return res.status(502).json({ error: 'The scan came back incomplete. Please try again.' }) }
     const catalog = await catalogCrossCheck(cardData)
     res.json({ success: true, card: cardData, catalog, scannedAt: new Date().toISOString() })
   } catch (err) {
@@ -1453,93 +1447,20 @@ app.get('/api/psa/cert-images', requireAuth, async (req, res) => {
 
 app.get('/api/comps/multigrade', requireAuth, async (req, res) => {
   try {
-    const { player, year, brand, cardNum, parallel, numbered } = req.query
+    const { player, year, brand, cardNum, parallel, sport, signature } = req.query
     if (!player) return res.status(400).json({ error: 'player is required' })
-    const brandFull = brand ? String(brand).trim() : ''
-    const parallelFull = parallel ? String(parallel).trim() : ''
-    const brandParallel = [brandFull, parallelFull].filter(Boolean).join(' ')
-    const cardNumStr = cardNum ? '#' + String(cardNum).replace(/^#/, '') : ''
-    const playerTrim = String(player).trim()
-    // Try progressively broader queries so a slightly-off set name or missing card number
-    // doesn't zero out comps that genuinely exist on SportsCardsPro.
-    const attemptParts = [
-      [year, brandParallel, playerTrim, cardNumStr],
-      [year, brandParallel, playerTrim],
-      [year, brandFull, playerTrim, cardNumStr],
-      [year, brandFull, playerTrim],
-      [year, playerTrim],
-    ]
-    const seen = new Set()
-    let lastQuery = ''
-    const lastName = playerTrim.split(/\s+/).pop() || ''
-    const norm = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
-    const isParallelProduct = name => /\[[^\]]+\]/.test(String(name || ''))
-
-    for (const parts of attemptParts) {
-      const q = parts.filter(Boolean).join(' ').trim()
-      if (!q || seen.has(q)) continue
-      seen.add(q); lastQuery = q
-      const search = await scpFetch('products', { q })
-      if (search.status === 'success' && search.products?.length) {
-        // Guard against SCP's search returning an unrelated player's card for a shared insert
-        // set/card-number — require the player's last name to actually appear in the product.
-        const nameMatches = lastName
-          ? search.products.filter(p => String(p['product-name'] || '').toLowerCase().includes(lastName.toLowerCase()))
-          : search.products
-        let pool = nameMatches.length ? nameMatches : (lastName ? [] : search.products)
-        if (pool.length) {
-          // Parallel-aware filtering: if the user specified a parallel/variation, prefer products
-          // naming it; if they left it blank, prefer the base (non-bracketed) product over parallel
-          // variants like "[Gold]" so we don't silently price a $8500 Gold parallel as if it were base.
-          if (parallelFull) {
-            const parallelLower = parallelFull.toLowerCase()
-            const withParallel = pool.filter(p => String(p['product-name'] || '').toLowerCase().includes(parallelLower))
-            if (withParallel.length) pool = withParallel
-          } else {
-            const base = pool.filter(p => !isParallelProduct(p['product-name']))
-            if (base.length) pool = base
-          }
-          // Card-number-aware ranking (hyphen-normalized) — number-matching entries first, then alternates.
-          let ranked = pool
-          if (cardNumStr) {
-            const num = norm(cardNumStr)
-            const withNum = pool.filter(p => norm(p['product-name'] || '').includes(num))
-            const withoutNum = pool.filter(p => !norm(p['product-name'] || '').includes(num))
-            if (withNum.length) ranked = [...withNum, ...withoutNum]
-          }
-          const candidates = ranked.slice(0, 3)
-          const results = []
-          for (const c of candidates) {
-            await new Promise(r => setTimeout(r, 1100))
-            const detail = await scpFetch('product', { id: c.id })
-            if (detail.status === 'success') {
-              results.push({
-                matchedProduct: detail['product-name'],
-                matchedSet: detail['console-name'],
-                productId: detail.id,
-                raw: centsToDollars(detail['loose-price']),
-                psa8: centsToDollars(detail['new-price']),
-                psa9: centsToDollars(detail['graded-price']),
-                psa10: centsToDollars(detail['manual-only-price']),
-                bgs10: centsToDollars(detail['bgs-10-price']),
-                cgc10: centsToDollars(detail['condition-17-price']),
-                sgc10: centsToDollars(detail['condition-18-price']),
-                grade95: centsToDollars(detail['box-only-price']),
-                cgcPristine: centsToDollars(detail['condition-19-price']),
-                bgsBlack: centsToDollars(detail['condition-20-price']),
-                salesVolume: detail['sales-volume'] ?? null,
-              })
-            }
-          }
-          if (results.length) {
-            const [top, ...alternates] = results
-            return res.json({ status: 'success', query: q, ...top, alternates })
-          }
-        }
-      }
-      await new Promise(r => setTimeout(r, 1100))
+    const { best, ranked, query } = await findScpCard({ player, year, brand, cardNum, parallel, sport, signature: signature === 'true' })
+    const options = ranked.filter(r => r !== best).slice(0, 6).map(cmOption)
+    if (!best) return res.json({ status: 'no_match', query, options })
+    const picks = [best, ...ranked.filter(r => r !== best && r.strong === 0)].slice(0, 3)
+    const results = []
+    for (const r of picks) {
+      const detail = await scpProduct(r.p.id)
+      if (detail.status === 'success') results.push(scpTierPrices(detail))
+      else if (r === best) return res.json({ status: 'no_match', query, options })
     }
-    res.json({ status: 'no_match', query: lastQuery })
+    const [top, ...alternates] = results
+    res.json({ status: 'success', query, confirmed: best.soft === 0, ...top, alternates, options })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
@@ -1551,11 +1472,14 @@ app.post('/api/comps/bulk-scp-refresh', requireAuth, async (req, res) => {
     // player_name/brand_parallel/card_number naming used internally by fetchTiersFromSCP) —
     // map them here rather than selecting nonexistent columns.
     const { data: rows, error } = await supabase.from('cards')
-      .select('id, player, brand, parallel, card_num, year, numbered, grade, sport, all_in_cost, comp_today, comp_30d, comp_history')
+      .select('id, player, brand, parallel, card_num, year, numbered, signature, grade, sport, all_in_cost, comp_today, comp_30d, comp_history')
     if (error) throw error
     const cards = rows.map(row => ({
       id: row.id,
       player_name: row.player || '',
+      brand: row.brand || '',
+      parallel: row.parallel || '',
+      signature: !!row.signature,
       brand_parallel: [row.brand, row.parallel].filter(Boolean).join(' '),
       card_number: row.card_num || '',
       year: row.year,
@@ -1643,12 +1567,15 @@ cron.schedule('0 2 * * 0', async () => {
     // referenced player_name/brand_parallel/card_number, which don't exist on the table, so this
     // cron has been throwing (and silently doing nothing) on every scheduled run. Fixed here.
     const { data: rows } = await supabase.from('cards')
-      .select('id, player, brand, parallel, card_num, year, numbered, grade, sport, all_in_cost, comp_raw, comp_psa9, comp_psa10, comp_today, comp_30d, comp_history')
+      .select('id, player, brand, parallel, card_num, year, numbered, signature, grade, sport, all_in_cost, comp_raw, comp_psa9, comp_psa10, comp_today, comp_30d, comp_history')
       .eq('comp_auto_refresh', true)
     if (!rows || rows.length === 0) return console.log('[CronRefresh] No cards to refresh')
     const cards = rows.map(row => ({
       id: row.id,
       player_name: row.player || '',
+      brand: row.brand || '',
+      parallel: row.parallel || '',
+      signature: !!row.signature,
       brand_parallel: [row.brand, row.parallel].filter(Boolean).join(' '),
       card_number: row.card_num || '',
       year: row.year,
@@ -2375,7 +2302,7 @@ cron.schedule('20 5 * * *', async () => {
 Sentry.setupExpressErrorHandler(app)
 
 app.listen(PORT, () => {
-  console.log('GradeEdge API v8.9.0 running on port ' + PORT)
+  console.log('GradeEdge API v8.10.0 running on port ' + PORT)
   console.log('Primary comp source: SportsCardsPro (sold-price based)')
   console.log('Sell/Watch/Hold signal engine: momentum + event-timing (strike-while-hot), active')
   console.log('SportsCardsPro token configured:', !!process.env.SPORTSCARDSPRO_API_TOKEN)
