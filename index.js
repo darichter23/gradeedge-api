@@ -248,9 +248,9 @@ function extractPlayerNameFromProduct(productName) {
 // Scores SportsCardsPro products against the details typed on the card. Player, sport and card
 // number are hard requirements; set and parallel words must line up. Returning "no exact match"
 // (with close options) is always better than pricing a different card.
-const CM_COLORS = ['red','blue','green','gold','orange','purple','pink','black','white','silver','aqua','teal','yellow','bronze','copper','platinum','magenta','fuchsia','neon','rose','camo','sepia','lime','navy','violet','rainbow']
+const CM_COLORS = ['red','blue','green','gold','orange','purple','pink','black','white','silver','aqua','teal','yellow','bronze','copper','platinum','magenta','fuchsia','neon','rose','camo','sepia','lime','navy','violet']
 const CM_FINISH = new Set([...CM_COLORS, 'auto','mini','patch','relic','xfractor','superfractor','wave','shimmer','geometric','pulsar','raywave','mojo','lava','speckle','atomic','sapphire','ice','scope','disco','hyper','velocity','sandglitter','glitter','diamond','burst','tiger','zebra','checkerboard','logofractor','reptilian','snakeskin','fireworks','negative','mosaic','fluorescent','marble','sparkle','laser'])
-const CM_WEAK = new Set(['refractor','prizm','foil','holo','holofoil','parallel','insert','base','rc','rookie','the','of','and','a','in','card','edition','variation','sp','ssp','numbered','nba','nfl','mlb','basketball','football','baseball','hockey','soccer','box','mega','megabox','hobby','retail','blaster'])
+const CM_WEAK = new Set(['rainbow','refractor','prizm','foil','holo','holofoil','parallel','insert','base','rc','rookie','the','of','and','a','in','card','edition','variation','sp','ssp','numbered','nba','nfl','mlb','basketball','football','baseball','hockey','soccer','box','mega','megabox','hobby','retail','blaster'])
 const CM_SPORTS = ['baseball', 'basketball', 'football', 'hockey', 'soccer']
 function cmTokens(s) {
   return String(s || '')
@@ -582,7 +582,7 @@ function computeSellSignal(card) {
 
 // ── Routes ──────────────────────────────────────────────────────────────────
 app.get('/', (req, res) => {
-  res.json({ status: 'GradeEdge API running', version: '8.10.0' })
+  res.json({ status: 'GradeEdge API running', version: '8.10.1' })
 })
 
 // Single-grade comp (used by edit modal / LiveCompFetcher) — still eBay-based for now.
@@ -1003,7 +1003,7 @@ async function catalogCrossCheck(card) {
       const { best, ranked, query } = await findScpCard({ player: card.player, year: card.year, brand: card.brand, parallel: variation, cardNum: card.cardNum, sport: card.sport, signature: !!card.autograph }, 2)
       out.query = query
       out.candidates = ranked.slice(0, 6).map(cmOption)
-      if (best && best.soft === 0) {
+      if (best && (best.soft === 0 || (card.cardNum && best.soft <= 2))) {
         if (best.year && best.year !== Number(card.year)) { card.year = best.year; out.applied.push('year') }
         if (!card.cardNum && best.num) { card.cardNum = best.num; out.applied.push('cardNum') }
         card.confidenceReason = `${card.confidenceReason || ''} Catalog match: ${best.p['product-name']} (${best.p['console-name']}).`.trim()
@@ -2302,7 +2302,7 @@ cron.schedule('20 5 * * *', async () => {
 Sentry.setupExpressErrorHandler(app)
 
 app.listen(PORT, () => {
-  console.log('GradeEdge API v8.10.0 running on port ' + PORT)
+  console.log('GradeEdge API v8.10.1 running on port ' + PORT)
   console.log('Primary comp source: SportsCardsPro (sold-price based)')
   console.log('Sell/Watch/Hold signal engine: momentum + event-timing (strike-while-hot), active')
   console.log('SportsCardsPro token configured:', !!process.env.SPORTSCARDSPRO_API_TOKEN)
