@@ -248,7 +248,7 @@ function extractPlayerNameFromProduct(productName) {
 // Scores SportsCardsPro products against the details typed on the card. Player, sport and card
 // number are hard requirements; set and parallel words must line up. Returning "no exact match"
 // (with close options) is always better than pricing a different card.
-const CM_COLORS = ['red','blue','green','gold','orange','purple','pink','black','white','silver','aqua','teal','yellow','bronze','copper','platinum','magenta','fuchsia','neon','rose','camo','sepia','lime','navy','violet']
+const CM_COLORS = ['red','blue','green','gold','orange','purple','pink','black','white','silver','aqua','teal','yellow','bronze','copper','platinum','magenta','fuchsia','neon','rose','camo','sepia','lime','navy','violet','burgundy','maroon','turquoise','lavender','brown','gray','grey','cyan','crimson','peach','ruby','emerald']
 const CM_FINISH = new Set([...CM_COLORS, 'auto','mini','patch','relic','xfractor','superfractor','wave','shimmer','geometric','pulsar','raywave','mojo','lava','speckle','atomic','sapphire','ice','scope','disco','hyper','velocity','sandglitter','glitter','diamond','burst','tiger','zebra','checkerboard','logofractor','reptilian','snakeskin','fireworks','negative','mosaic','fluorescent','marble','sparkle','laser'])
 const CM_WEAK = new Set(['rainbow','refractor','prizm','foil','holo','holofoil','parallel','insert','base','rc','rookie','the','of','and','a','in','card','edition','variation','sp','ssp','numbered','nba','nfl','mlb','basketball','football','baseball','hockey','soccer','box','mega','megabox','hobby','retail','blaster'])
 const CM_SPORTS = ['baseball', 'basketball', 'football', 'hockey', 'soccer']
@@ -261,6 +261,9 @@ function cmTokens(s) {
     .map(w => /^(autographs?|autos?|signatures?|signed|signings?)$/.test(w) ? 'auto' : w)
     .map(w => (w.length > 3 && w.endsWith('s') && !w.endsWith('ss')) ? w.slice(0, -1) : w)
 }
+// Print run only: "12/75", "/75" and "#12/75" are all 75. The copy number never matters for a comp.
+const printRun = s => { const m = String(s || '').match(/\/\s*(\d{1,5})\b/); return m ? Number(m[1]) : null }
+const dropSerials = s => String(s || '').replace(/#?\b\d*\s*\/\s*\d+\b/g, ' ')
 const cmNum = n => String(n || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^0+(?=\d)/, '')
 const cmNameTokens = n => cmTokens(String(n || '').toLowerCase()).filter(w => !/^(jr|sr|ii|iii|iv)$/.test(w))
 function scoreCardMatch(card, prod) {
@@ -283,9 +286,11 @@ function scoreCardMatch(card, prod) {
     else if (!(d === 1 && sportName !== 'baseball')) { score -= 2; soft++ }
   }
   const setT = [...new Set(cmTokens(consoleName.replace(/^[A-Za-z]+\s+Cards\s+/i, '').replace(/\([^)]*\)/g, ' ').replace(/\b(19|20)\d{2}\b/, ' ')))]
-  const parT = [...new Set((name.match(/\[([^\]]+)\]/g) || []).flatMap(t => cmTokens(t)))].filter(w => !/^(rc|sp|ssp)$/.test(w))
-  const brandT = [...new Set(cmTokens(String(card.brand || '').replace(/\b(19|20)\d{2}\b/, ' ')))]
-  const varT = [...new Set([...cmTokens(card.parallel), ...(card.signature ? ['auto'] : [])])]
+  const parT = [...new Set((name.match(/\[([^\]]+)\]/g) || []).flatMap(t => cmTokens(dropSerials(t))))].filter(w => !/^(rc|sp|ssp)$/.test(w))
+  const brandT = [...new Set(cmTokens(dropSerials(card.brand).replace(/\b(19|20)\d{2}\b/, ' ')))]
+  const varT = [...new Set([...cmTokens(dropSerials(card.parallel)), ...(card.signature ? ['auto'] : [])])]
+  // Parallel words repeated in the brand box are already covered by the parallel check.
+  for (let i = brandT.length - 1; i >= 0; i--) if (varT.includes(brandT[i]) && !setT.includes(brandT[i])) brandT.splice(i, 1)
   const all = new Set([...brandT, ...varT])
   for (const w of setT) {
     if (all.has(w)) score += CM_WEAK.has(w) ? 0.5 : 3
@@ -301,6 +306,14 @@ function scoreCardMatch(card, prod) {
   for (const w of varT) if (!parT.includes(w) && !setT.includes(w)) {
     if (CM_FINISH.has(w)) { score -= 6; strong++ } else if (CM_WEAK.has(w)) score -= 0.5; else { score -= 2; soft++ }
   }
+  // A variation was typed but this is the plain card and its set shares none of those words: wrong price.
+  const varStrong = varT.filter(w => !CM_WEAK.has(w) && w !== 'auto')
+  if (!parT.length && varStrong.length && !varStrong.some(w => setT.includes(w))) strong++
+  // Serial number: a different print run is a different card; the same run backs the match up. A numbered
+  // card with no variation typed can't be told from the plain version, so it is only ever a likely match.
+  const run = printRun(card.numbered), prodRun = printRun((name.match(/\[[^\]]+\]/g) || []).join(' ') + ' ' + ((name.match(/\s\/\s*\d+/) || [])[0] || ''))
+  if (run && prodRun) { if (run === prodRun) score += 4; else { score -= 8; strong++ } }
+  else if (run && !parT.length && !varT.length) soft++
   // Without a card number the set has to agree completely before we trust it.
   if (!card.cardNum && soft) strong++
   // A name + number coincidence in some other product line is not a match.
@@ -381,7 +394,7 @@ async function fetchTiersFromSCP(card) {
   }
   const want = {
     player: card.player_name, year: card.year, sport: card.sport, signature: !!card.signature,
-    brand: card.brand || card.brand_parallel, parallel: card.brand ? card.parallel : '', cardNum: card.card_number,
+    brand: card.brand || card.brand_parallel, parallel: card.brand ? card.parallel : '', cardNum: card.card_number, numbered: card.numbered,
   }
   const { best, ranked, query } = await findScpCard(want)
   const options = ranked.filter(r => r !== best).slice(0, 6).map(cmOption)
@@ -596,7 +609,7 @@ function computeSellSignal(card) {
 
 // ── Routes ──────────────────────────────────────────────────────────────────
 app.get('/', (req, res) => {
-  res.json({ status: 'GradeEdge API running', version: '8.10.3' })
+  res.json({ status: 'GradeEdge API running', version: '8.10.4' })
 })
 
 // Single-grade comp (used by edit modal / LiveCompFetcher) — still eBay-based for now.
@@ -1461,9 +1474,9 @@ app.get('/api/psa/cert-images', requireAuth, async (req, res) => {
 
 app.get('/api/comps/multigrade', requireAuth, async (req, res) => {
   try {
-    const { player, year, brand, cardNum, parallel, sport, signature } = req.query
+    const { player, year, brand, cardNum, parallel, numbered, sport, signature } = req.query
     if (!player) return res.status(400).json({ error: 'player is required' })
-    const { best, ranked, query } = await findScpCard({ player, year, brand, cardNum, parallel, sport, signature: signature === 'true' })
+    const { best, ranked, query } = await findScpCard({ player, year, brand, cardNum, parallel, numbered, sport, signature: signature === 'true' })
     const options = ranked.filter(r => r !== best).slice(0, 6).map(cmOption)
     if (!best) return res.json({ status: 'no_match', query, options })
     const picks = [best, ...ranked.filter(r => r !== best && r.strong === 0)].slice(0, 3)
@@ -2320,7 +2333,7 @@ cron.schedule('20 5 * * *', async () => {
 Sentry.setupExpressErrorHandler(app)
 
 app.listen(PORT, () => {
-  console.log('GradeEdge API v8.10.3 running on port ' + PORT)
+  console.log('GradeEdge API v8.10.4 running on port ' + PORT)
   console.log('Primary comp source: SportsCardsPro (sold-price based)')
   console.log('Sell/Watch/Hold signal engine: momentum + event-timing (strike-while-hot), active')
   console.log('SportsCardsPro token configured:', !!process.env.SPORTSCARDSPRO_API_TOKEN)
