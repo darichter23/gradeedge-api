@@ -319,6 +319,17 @@ function rankCardMatches(card, products) {
 
 // Runs the searches most likely to surface the exact card first. SCP's search works best as
 // "Player #Number Set"; leading with the year hides cards filed under the other half of a season.
+// Unattended refreshes may only save a match that is exact, or a likely one whose price is in line
+// with what is already saved. Anything else keeps the old price until the owner checks it.
+function safeToAutoSave(card, scp) {
+  if (!scp.matched) return false
+  if (scp.confirmed) return true
+  for (const [k, c] of [['psa10', 'comp_psa10'], ['psa9', 'comp_psa9'], ['raw', 'comp_raw']]) {
+    const now = Number(scp[k]), before = Number(card[c])
+    if (now > 0 && before > 0) return now / before < 2 && before / now < 2
+  }
+  return false
+}
 async function findScpCard(card, maxQueries = 4) {
   const num = card.cardNum ? '#' + String(card.cardNum).trim().replace(/^#/, '') : ''
   const player = String(card.player || '').trim(), brand = String(card.brand || '').trim(), parallel = String(card.parallel || '').trim()
@@ -582,7 +593,7 @@ function computeSellSignal(card) {
 
 // ── Routes ──────────────────────────────────────────────────────────────────
 app.get('/', (req, res) => {
-  res.json({ status: 'GradeEdge API running', version: '8.10.1' })
+  res.json({ status: 'GradeEdge API running', version: '8.10.2' })
 })
 
 // Single-grade comp (used by edit modal / LiveCompFetcher) — still eBay-based for now.
@@ -1472,7 +1483,7 @@ app.post('/api/comps/bulk-scp-refresh', requireAuth, async (req, res) => {
     // player_name/brand_parallel/card_number naming used internally by fetchTiersFromSCP) —
     // map them here rather than selecting nonexistent columns.
     const { data: rows, error } = await supabase.from('cards')
-      .select('id, player, brand, parallel, card_num, year, numbered, signature, grade, sport, all_in_cost, comp_today, comp_30d, comp_history')
+      .select('id, player, brand, parallel, card_num, year, numbered, signature, grade, sport, all_in_cost, comp_raw, comp_psa9, comp_psa10, comp_today, comp_30d, comp_history')
     if (error) throw error
     const cards = rows.map(row => ({
       id: row.id,
@@ -1487,6 +1498,9 @@ app.post('/api/comps/bulk-scp-refresh', requireAuth, async (req, res) => {
       grade: row.grade,
       sport: row.sport,
       all_in_cost: row.all_in_cost,
+      comp_raw: row.comp_raw,
+      comp_psa9: row.comp_psa9,
+      comp_psa10: row.comp_psa10,
       comp_today: row.comp_today,
       comp_30d: row.comp_30d,
       comp_history: row.comp_history,
@@ -1499,7 +1513,7 @@ app.post('/api/comps/bulk-scp-refresh', requireAuth, async (req, res) => {
         try {
           const scp = await fetchTiersFromSCP(card)
           const now = new Date().toISOString()
-          if (!scp.matched) {
+          if (!safeToAutoSave(card, scp)) {
             notFound++
             console.log(`[BulkSCP] no match: ${card.player_name} (${card.id})`)
           } else {
@@ -1598,7 +1612,8 @@ cron.schedule('0 2 * * 0', async () => {
           headers: { 'Content-Type': 'application/json', 'x-internal-key': process.env.SUPABASE_SERVICE_KEY },
           body: JSON.stringify({ card })
         })
-        const { raw, psa9, psa10, matched } = await r.json()
+        const { raw, psa9, psa10, matched, confirmed } = await r.json()
+        if (!safeToAutoSave(card, { matched, confirmed, raw: raw?.median, psa9: psa9?.median, psa10: psa10?.median })) { console.log(`[CronRefresh] kept saved comps, no safe match: ${card.player_name} (${card.id})`); continue }
         const now = new Date().toISOString()
         const scpFlat = { matched: !!matched, raw: raw?.median ?? null, psa9: psa9?.median ?? null, psa10: psa10?.median ?? null, vol: raw?.count ?? psa9?.count ?? psa10?.count ?? null }
         const tierKey = tierKeyForCard(card)
@@ -2302,7 +2317,7 @@ cron.schedule('20 5 * * *', async () => {
 Sentry.setupExpressErrorHandler(app)
 
 app.listen(PORT, () => {
-  console.log('GradeEdge API v8.10.1 running on port ' + PORT)
+  console.log('GradeEdge API v8.10.2 running on port ' + PORT)
   console.log('Primary comp source: SportsCardsPro (sold-price based)')
   console.log('Sell/Watch/Hold signal engine: momentum + event-timing (strike-while-hot), active')
   console.log('SportsCardsPro token configured:', !!process.env.SPORTSCARDSPRO_API_TOKEN)
