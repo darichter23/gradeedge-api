@@ -274,10 +274,13 @@ function scoreCardMatch(card, prod) {
   let score = 0, strong = 0, soft = 0
   const py = (consoleName.match(/\b(19|20)\d{2}\b/) || [])[0]
   if (card.year && py) {
-    // Season sports straddle two years (SCP files 2025-26 as 2025), so one year off is tolerated.
-    const d = Math.abs(parseInt(py, 10) - parseInt(card.year, 10))
-    if (d > 1) return null
-    score += d ? 0 : 4
+    // SCP files a 2025-26 season as 2025 while the card's copyright says 2026, so "typed one year
+    // later" is normal for season sports. Any other one-year gap is only a possible match.
+    const d = parseInt(card.year, 10) - parseInt(py, 10)
+    if (Math.abs(d) > 1) return null
+    const sportName = pSport || cSport
+    if (d === 0) score += 4
+    else if (!(d === 1 && sportName !== 'baseball')) { score -= 2; soft++ }
   }
   const setT = [...new Set(cmTokens(consoleName.replace(/^[A-Za-z]+\s+Cards\s+/i, '').replace(/\([^)]*\)/g, ' ').replace(/\b(19|20)\d{2}\b/, ' ')))]
   const parT = [...new Set((name.match(/\[([^\]]+)\]/g) || []).flatMap(t => cmTokens(t)))].filter(w => !/^(rc|sp|ssp)$/.test(w))
@@ -343,7 +346,7 @@ async function findScpCard(card, maxQueries = 4) {
     pool = pool.concat(await withRetry429(() => scpSearchCached(q), [2500, 5000]))
     const r = rankCardMatches(card, pool)
     ranked = r.ranked; best = r.best
-    if (best && best.soft === 0) break
+    if (best && best.soft === 0 && (!card.year || best.year === Number(card.year))) break
   }
   return { best, ranked, query }
 }
@@ -593,7 +596,7 @@ function computeSellSignal(card) {
 
 // ── Routes ──────────────────────────────────────────────────────────────────
 app.get('/', (req, res) => {
-  res.json({ status: 'GradeEdge API running', version: '8.10.2' })
+  res.json({ status: 'GradeEdge API running', version: '8.10.3' })
 })
 
 // Single-grade comp (used by edit modal / LiveCompFetcher) — still eBay-based for now.
@@ -2317,7 +2320,7 @@ cron.schedule('20 5 * * *', async () => {
 Sentry.setupExpressErrorHandler(app)
 
 app.listen(PORT, () => {
-  console.log('GradeEdge API v8.10.2 running on port ' + PORT)
+  console.log('GradeEdge API v8.10.3 running on port ' + PORT)
   console.log('Primary comp source: SportsCardsPro (sold-price based)')
   console.log('Sell/Watch/Hold signal engine: momentum + event-timing (strike-while-hot), active')
   console.log('SportsCardsPro token configured:', !!process.env.SPORTSCARDSPRO_API_TOKEN)
